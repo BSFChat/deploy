@@ -525,11 +525,21 @@ printf '%s\n' "$STAMP" > "$STAGE/BACKUP_TIMESTAMP_UTC"
 # Rename the staging directory to its final name first, so the archive's
 # top-level directory is stable and --verify/restore can find it.
 mv "$STAGE" "$DEST/$NAME"
+# Written under a hidden .partial name and renamed only once gzip has read it
+# back. tar straight to $ARCHIVE meant a run that died mid-write — disk full,
+# killed by the unit's timeout — left a truncated bsfchat-<stamp>.tar.gz that
+# looked like every good one: prune counted it as a backup (so "there are now
+# NO backups" stayed quiet), and "restore the newest archive" picked it. The
+# .partial name does not match prune's pattern and is removed by the trap.
+PARTIAL="$DEST/.$NAME.tar.gz.partial"
 # shellcheck disable=SC2064
-trap "rm -rf '$DEST/$NAME'" EXIT INT TERM
+trap "rm -rf '$DEST/$NAME' '$PARTIAL'" EXIT INT TERM
 
-tar czf "$ARCHIVE" -C "$DEST" "$NAME"
-chmod 600 "$ARCHIVE"
+tar czf "$PARTIAL" -C "$DEST" "$NAME"
+chmod 600 "$PARTIAL"
+gzip -t "$PARTIAL" || die "the archive failed its gzip check right after being written,
+         so it was not kept. Check free space in $DEST and run again."
+mv "$PARTIAL" "$ARCHIVE"
 rm -rf "$DEST/$NAME"
 trap - EXIT INT TERM
 
