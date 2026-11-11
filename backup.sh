@@ -11,6 +11,9 @@
 #   ./backup.sh --prune-older-than 30
 #                               write an archive, then delete archives that are
 #                               30 or more days old
+#   ./backup.sh --prune-older-than 30 --keep-min 3
+#                               the same, but never delete the newest 3
+#                               archives for age (see "Retention" below)
 #   ./backup.sh --prune-only --prune-older-than 30 --dry-run
 #                               change nothing; list exactly what retention
 #                               would delete. Read-only; safe to run any time
@@ -123,6 +126,12 @@
 # state every night for a month first. Watch it (`systemctl list-timers`,
 # `systemctl --failed`) rather than trading the privacy guarantee away for it.
 #
+# --keep-min N is that trade, made explicitly when an operator wants it: the
+# newest N archives are never deleted for age, so failing backups can no longer
+# end with zero. The price is the guarantee — a protected archive is held past
+# the retention period — so it defaults to 0 (strict), and every prune that
+# holds one says so. Set it via BACKUP_KEEP_MIN in .env.
+#
 # --require-private-dest is what makes automating this defensible at all. One
 # archive taken by hand and encrypted off the host is a different risk from
 # thirty plaintext copies of every message, the OIDC signing key and the TURN
@@ -215,6 +224,7 @@ fi
 WITH_MEDIA=1
 DEST=backups
 PRUNE_DAYS=""
+KEEP_MIN=0
 PRUNE_ONLY=0
 DRY_RUN=0
 REQUIRE_PRIVATE_DEST=0
@@ -230,6 +240,11 @@ while [ "$#" -gt 0 ]; do
             [ "$#" -gt 0 ] || die "--prune-older-than needs a number of days."
             PRUNE_DAYS="$1" ;;
         --prune-older-than=*)  PRUNE_DAYS="${1#*=}" ;;
+        --keep-min)
+            shift
+            [ "$#" -gt 0 ] || die "--keep-min needs a number of archives."
+            KEEP_MIN="$1" ;;
+        --keep-min=*)          KEEP_MIN="${1#*=}" ;;
         --*)                   die "Unknown option: $1" ;;
         *)                     DEST="$1" ;;
     esac
@@ -247,6 +262,10 @@ if [ -n "$PRUNE_DAYS" ]; then
         die "--prune-older-than 0 would delete the backup this script just took.
          If you want no retained backups, do not run this script."
 fi
+
+case "$KEEP_MIN" in
+    ''|*[!0-9]*) die "--keep-min takes a whole number of archives, got: $KEEP_MIN" ;;
+esac
 
 if [ "$PRUNE_ONLY" = 1 ] && [ -z "$PRUNE_DAYS" ]; then
     die "--prune-only needs --prune-older-than DAYS. Refusing to guess a
@@ -326,11 +345,41 @@ prune() {
 
     # `|| true` inside the substitution: find exits non-zero on an unreadable
     # entry, and `set -e` would take the whole script down mid-retention.
-    victims=$(find "$DEST" -maxdepth 1 -type f -name 'bsfchat-*.tar.gz' \
+    aged=$(find "$DEST" -maxdepth 1 -type f -name 'bsfchat-*.tar.gz' \
                    -mtime "+$threshold" 2>/dev/null | sort || true)
     kept=$(find "$DEST" -maxdepth 1 -type f -name 'bsfchat-*.tar.gz' 2>/dev/null | wc -l | tr -d ' ' || true)
 
+    # --keep-min N: the newest N archives are never deleted for age. Newest by
+    # NAME, which carries the UTC stamp the archive was taken at, so a file
+    # copied in yesterday does not count as tonight's backup. 0 (the default)
+    # is strict retention, exactly as before. Anything this protects is held
+    # PAST the retention period, which is said out loud below every time.
+    protected=""
+    if [ "$KEEP_MIN" -gt 0 ]; then
+        protected=$(find "$DEST" -maxdepth 1 -type f -name 'bsfchat-*.tar.gz' 2>/dev/null \
+                        | sort -r | head -n "$KEEP_MIN" || true)
+    fi
+    victims=""
+    held=0
+    for f in $aged; do
+        if [ -n "$protected" ] && printf '%s\n' "$protected" | grep -qxF "$f"; then
+            held=$(( held + 1 ))
+            note "kept past retention (--keep-min $KEEP_MIN): $f"
+            continue
+        fi
+        victims="$victims $f"
+    done
+    if [ "$held" -gt 0 ]; then
+        note ""
+        note "WARNING: $held archive(s) are $days or more days old and were kept only"
+        note "         because they are among the newest $KEEP_MIN. That means no newer"
+        note "         backup exists to replace them — backups have been failing — and"
+        note "         this host now holds data past the retention period it states."
+        note "         Fix the backup, and the next successful runs will retire them."
+    fi
+
     if [ -z "$victims" ]; then
+        [ "$held" -gt 0 ] && return 0
         note "retention: nothing is $days days old or older in $DEST ($kept archive(s) held)."
         return 0
     fi

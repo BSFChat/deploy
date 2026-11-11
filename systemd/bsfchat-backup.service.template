@@ -89,7 +89,9 @@ TimeoutStartSec=3600
 # policy-correct outcome and a loud one: the unit is failed nightly for
 # ${BACKUP_RETENTION_DAYS} days first, and the prune says "there are now NO backups" when it
 # happens. Watch it (see the runbook) rather than trading the guarantee away.
-ExecStartPre=${DEPLOY_DIR}/backup.sh --prune-only --prune-older-than ${BACKUP_RETENTION_DAYS} --require-private-dest ${DEPLOY_DIR}/backups
+# BACKUP_KEEP_MIN (0 = strict, the default) is the opt-out from that trade:
+# the newest N archives are never pruned for age. See .env.example.
+ExecStartPre=${DEPLOY_DIR}/backup.sh --prune-only --prune-older-than ${BACKUP_RETENTION_DAYS} --keep-min ${BACKUP_KEEP_MIN} --require-private-dest ${DEPLOY_DIR}/backups
 ExecStart=${DEPLOY_DIR}/backup.sh --require-private-dest ${DEPLOY_DIR}/backups
 
 # Output goes to the journal. `journalctl -u bsfchat-backup.service` is then

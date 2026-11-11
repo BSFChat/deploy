@@ -904,6 +904,26 @@ If you change either number, change the policy too. A policy that states a
 retention period it does not implement is the specific failure that document
 exists to avoid.
 
+### How backup retention is enforced: strict, or keep the newest N
+
+The nightly unit prunes **before** it backs up, so retention holds even when
+backups fail. The consequence: a schedule that fails for longer than
+`BACKUP_RETENTION_DAYS` ends with **no backups**. That is the default
+(`BACKUP_KEEP_MIN=0`, strict).
+
+`BACKUP_KEEP_MIN=N` in `.env` (re-run `./setup.sh`, reinstall the unit) never
+deletes the newest N archives for age. Failing backups then leave you the last
+N good ones instead of nothing, but those archives are held past the stated
+period, so the journal warns on every prune that does it. Pick one deliberately:
+
+| | Strict (`0`, default) | Keep newest N |
+| --- | --- | --- |
+| Backups fail for longer than the period | last archive deleted; zero left | newest N kept |
+| Privacy-policy period | always honoured | exceeded while backups are failing |
+| Erasure requests | gone from backups within the period | can survive in the held archives |
+
+The same option is `./backup.sh --keep-min N` by hand.
+
 ### Why log retention is a security control here, not housekeeping
 
 The `bsfchat` log format keeps session tokens out of the access log. Nothing

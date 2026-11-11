@@ -231,6 +231,17 @@ esac
     die "BACKUP_RETENTION_DAYS is $BACKUP_RETENTION_DAYS. A retention period of
          zero days would delete each night's backup as soon as it was taken.
          To stop taking backups, disable bsfchat-backup.timer instead."
+# Strict (0) unless the operator opts in; see .env.example for the trade.
+BACKUP_KEEP_MIN=${BACKUP_KEEP_MIN:-0}
+case "$BACKUP_KEEP_MIN" in
+    ''|*[!0-9]*) die "BACKUP_KEEP_MIN must be a whole number of archives, got:
+         $BACKUP_KEEP_MIN" ;;
+esac
+if [ "$BACKUP_KEEP_MIN" -gt 0 ]; then
+    note "NOTE: BACKUP_KEEP_MIN=$BACKUP_KEEP_MIN — the newest $BACKUP_KEEP_MIN backup(s) are never"
+    note "      deleted for age, so failing backups can hold data past the"
+    note "      $BACKUP_RETENTION_DAYS-day period. Say so in your privacy policy if you rely on it."
+fi
 if [ "$BACKUP_RETENTION_DAYS" -gt 30 ]; then
     note "WARNING: BACKUP_RETENTION_DAYS=$BACKUP_RETENTION_DAYS, but bsfchat.com/privacy"
     note "         states thirty days. Every archive is a complete plaintext copy"
@@ -324,6 +335,7 @@ render() {
         -e "s|\${ALLOW_PEER_TO_PEER}|$ALLOW_PEER_TO_PEER|g" \
         -e "s|\${DEPLOY_DIR}|$DEPLOY_DIR|g" \
         -e "s|\${BACKUP_RETENTION_DAYS}|$BACKUP_RETENTION_DAYS|g" \
+        -e "s|\${BACKUP_KEEP_MIN}|$BACKUP_KEEP_MIN|g" \
         "$src" > "$dst"
     note "wrote $dst"
 }
