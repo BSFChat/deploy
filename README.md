@@ -19,15 +19,27 @@ cd /opt/bsfchat
 cp .env.example .env
 $EDITOR .env          # CHAT_HOST, ID_HOST, TURN_HOST, TURN_EXTERNAL_IP
 
-# 3. Generate the config (also generates the TURN secret)
-./setup.sh
+# 3. Generate the config (also generates the TURN secret). As root: the
+#    rendered configs and data/ are chowned to the container uids, which only
+#    root can do. It refuses to run without root on a rootful Docker host.
+sudo ./setup.sh
 
 # 4. Start
 docker compose up -d
 ```
 
 `./setup.sh --check` re-validates `.env` and the generated files without
-writing anything. Re-run `./setup.sh` after **any** change to `.env`.
+writing anything. Re-run `sudo ./setup.sh` after **any** change to `.env`.
+
+`setup.sh` reads `.env` as data, not as a shell script: `KEY=value`, values
+optionally in `"…"` or `'…'`, `#` comments. Every value is checked for what it
+is — hostnames must be RFC 1123 names, ports 1-65535, `TURN_EXTERNAL_IP` an
+address — and anything else (a `|`, `&`, `;`, quote, space or `$(…)`) is
+refused with the line it came from rather than pasted into a config.
+
+On **rootless Docker** or **userns-remap**, run it as the Docker user instead;
+it detects both from `docker info`. If it cannot reach Docker to ask, say so
+explicitly: `BSFCHAT_DOCKER_MODE=rootless ./setup.sh`.
 
 ### The two settings people get wrong
 
@@ -82,19 +94,72 @@ config, and read its output: `systemctl reload nginx` with a broken config
 leaves the old one serving and puts the error in the journal, which from the
 outside looks exactly like a reload that did nothing.
 
-**Read the header comment in that file before you go live.** As generated it
-listens on port 80 only, which is fine while you obtain a certificate and not
-fine afterwards. If you terminate TLS at Cloudflare with SSL/TLS mode
-"Flexible", the CDN-to-origin leg is plaintext HTTP across the public
-internet — every message, media upload and access token readable by anyone
-on that path. Get a certificate on the origin:
+### Origin TLS: `TLS_MODE`
+
+TLS is a setting in `.env`, not an edit to the rendered file — a hand edit is
+overwritten by the next `./setup.sh`:
+
+| `TLS_MODE` | Renders |
+|---|---|
+| `off` (default) | Port 80 only, proxying. Only while you obtain a certificate. |
+| `letsencrypt` | 443 for both hosts with HSTS, from one certificate at `/etc/letsencrypt/live/CHAT_HOST/`. Port 80 serves only `/.well-known/acme-challenge/` and redirects everything else to https. |
+| `custom` | The same, from `TLS_CERT` / `TLS_KEY` — e.g. a Cloudflare Origin CA certificate. |
+
+Both hosts share **one** certificate in either mode, so it must name both
+`CHAT_HOST` and `ID_HOST` (or be a wildcard covering them).
+
+If you terminate TLS at Cloudflare with SSL/TLS mode "Flexible", the
+CDN-to-origin leg is plaintext HTTP across the public internet — every
+message, media upload and access token readable by anyone on that path. Do
+not leave `TLS_MODE=off` on a live server.
+
+**Let's Encrypt.** With the `TLS_MODE=off` config installed and DNS pointing
+here, issue one certificate for both names through the webroot nginx already
+serves:
 
 ```bash
-sudo certbot --nginx -d chat.example.com -d id.example.com
+sudo certbot certonly --webroot -w /var/www/html \
+    -d chat.example.com -d id.example.com \
+    --deploy-hook 'systemctl reload nginx'
 ```
 
-then uncomment the TLS blocks and the `return 301` redirects in the file, and
-set Cloudflare to **Full (strict)**.
+The **first** `-d` names the directory: certbot stores the pair under
+`/etc/letsencrypt/live/chat.example.com/`, which is exactly where
+`TLS_MODE=letsencrypt` points both server blocks. (If certbot reports a
+different lineage, e.g. `chat.example.com-0001`, set `TLS_CERT`/`TLS_KEY` to
+it.) Do not use `certbot --nginx`: it edits the installed copy, which then
+differs from what `./setup.sh` renders. Then:
+
+```bash
+$EDITOR .env                 # TLS_MODE=letsencrypt
+sudo ./setup.sh
+sudo ./setup.sh --check      # cert exists, key matches, names covered
+sudo cp nginx/bsfchat.conf /etc/nginx/sites-available/bsfchat
+sudo nginx -t && sudo systemctl reload nginx
+```
+
+Renewal keeps working because the port-80 ACME location survives the
+redirect, and the deploy hook reloads nginx onto the new certificate.
+
+**Cloudflare Origin CA (or any certificate you bring).** Create an origin
+certificate for `example.com` and `*.example.com`, save it as e.g.
+`/etc/ssl/bsfchat/origin.pem` and the key as `/etc/ssl/bsfchat/origin.key`
+(`chmod 600`, owned by root), then set:
+
+```bash
+TLS_MODE=custom
+TLS_CERT=/etc/ssl/bsfchat/origin.pem
+TLS_KEY=/etc/ssl/bsfchat/origin.key
+```
+
+and run the same render / `--check` / install / `nginx -t` sequence. An Origin
+CA certificate is trusted only by Cloudflare, so set SSL/TLS mode to
+**Full (strict)** and keep the hosts proxied ("orange cloud").
+
+`./setup.sh --check` refuses a TLS mode whose certificate or key is missing,
+unreadable, expired or mismatched, and warns about a name the certificate
+does not cover. Run it as root: `/etc/letsencrypt/live` is not readable
+otherwise.
 
 Two proxy settings are load-bearing:
 
@@ -1421,28 +1486,24 @@ before upgrading anything you cannot afford to lose — `./backup.sh`, not a
 
 ### File ownership
 
-The images run as uid/gid **10001**, not root. `./setup.sh` chowns
-`data/server` and `data/identity` to match. If it could not (it says so),
-do it yourself:
-
-```bash
-sudo chown -R 10001:10001 data/server data/identity
-```
-
-Otherwise the containers start, fail to open their database or write their
-signing keys, and report a permission error that reads like an application
-bug.
+The images run as uid/gid **10001**, not root. `sudo ./setup.sh` chowns
+`data/server` and `data/identity` to match. Without that the containers
+start, fail to open their database or write their signing keys, and report a
+permission error that reads like an application bug — which is why setup.sh
+now **refuses to run as non-root on a rootful Docker host** instead of
+printing a note and "Done", and fails outright if even root cannot chown
+(NFS with `root_squash`, say).
 
 `./setup.sh` also sets modes, and the two rendered configs that carry the TURN
 shared secret — `config/server.toml` and `config/turnserver.conf` — are chowned
 to the uid that reads them (10001 for the server, 65534 for coturn, which runs
 as `nobody`) and set to `0640`. If it could not chown them it leaves them
-`0600` and says so, which is correct under rootless docker and means "not run
-as root" on a rootful host. It deliberately does **not** widen them to `0644`
+`0600` and says so, which is correct under rootless docker / userns-remap
+(the only case where a non-root run gets that far). It deliberately does **not** widen them to `0644`
 to make a container start: a container that will not start is loud and
 fixable, a world-readable secret is neither. If coturn exits complaining it
-cannot read `/etc/coturn/turnserver.conf`, that is this, and the fix is the
-`sudo chown` line setup.sh prints.
+cannot read `/etc/coturn/turnserver.conf`, that is this: re-run
+`sudo ./setup.sh`.
 
 `./setup.sh --check` re-checks those modes and warns if anything has gone
 world-readable since.

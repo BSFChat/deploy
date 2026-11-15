@@ -121,7 +121,58 @@ check_installed_unit() {
 note() { printf '  %s\n' "$1"; }
 
 # ---------------------------------------------------------------------------
-# Load .env
+# Who is running this, against which Docker
+# ---------------------------------------------------------------------------
+# The rendered configs and data directories have to be owned by the uids the
+# containers run as, and only root can chown to those. On a rootful Docker
+# host — the default install — a non-root run cannot do that, and used to
+# print a NOTE, say "Done" and leave containers that then failed in ways that
+# read like application bugs. Refuse instead. Rootless Docker and userns-remap
+# are the cases where a non-root run is right: there the container uids map
+# onto the invoking user's range and the chown is not wanted.
+#
+# BSFCHAT_DOCKER_MODE=rootful|rootless|userns overrides the detection, for a
+# host where `docker info` is not reachable from this shell.
+detect_docker_mode() {
+    if [ -n "${BSFCHAT_DOCKER_MODE:-}" ]; then
+        printf '%s\n' "$BSFCHAT_DOCKER_MODE"; return 0
+    fi
+    command -v docker >/dev/null 2>&1 || { echo unknown; return 0; }
+    opts=$(docker info --format '{{json .SecurityOptions}}' 2>/dev/null) ||
+        { echo unknown; return 0; }
+    case "$opts" in
+        *rootless*) echo rootless ;;
+        *userns*)   echo userns ;;
+        *)          echo rootful ;;
+    esac
+}
+
+IS_ROOT=0
+[ "$(id -u)" = 0 ] && IS_ROOT=1
+
+if [ "$CHECK_ONLY" = 0 ] && [ "$IS_ROOT" = 0 ]; then
+    DOCKER_MODE=$(detect_docker_mode)
+    case "$DOCKER_MODE" in
+        rootless|userns) ;;
+        rootful)
+            die "setup.sh needs root on this host: Docker here is rootful, and the
+         rendered configs and data/ must be chowned to the container uids
+         ($SERVER_UID, $COTURN_UID), which only root can do. Run:
+             sudo ./setup.sh" ;;
+        unknown)
+            die "Could not ask Docker whether it runs rootless (docker is not
+         installed, or this user cannot reach its socket). On a standard
+         rootful install, run:
+             sudo ./setup.sh
+         If this host really runs rootless Docker or userns-remap, say so:
+             BSFCHAT_DOCKER_MODE=rootless ./setup.sh" ;;
+        *)
+            die "BSFCHAT_DOCKER_MODE must be rootful, rootless or userns, got: $DOCKER_MODE" ;;
+    esac
+fi
+
+# ---------------------------------------------------------------------------
+# Load .env — parsed, not sourced
 # ---------------------------------------------------------------------------
 if [ ! -f .env ]; then
     [ "$CHECK_ONLY" = 1 ] && die ".env does not exist. Run: cp .env.example .env"
@@ -132,18 +183,157 @@ if [ ! -f .env ]; then
          TURN_EXTERNAL_IP), then run ./setup.sh again."
 fi
 
-# shellcheck disable=SC1091
-. ./.env
+# .env used to be `. ./.env`: executed as shell, so a stray $(...) or backtick
+# in a value ran, and whatever came out was then pasted into sed and into
+# config files unchecked. Now it is read as data, the way docker compose reads
+# it — KEY=value, optionally "quoted" or 'quoted', an unquoted value ending at
+# ` #` — and only the keys this script knows are taken. Every value is then
+# validated below before it goes anywhere near a template.
+ENV_KEYS="CHAT_HOST ID_HOST TURN_HOST TURN_REALM TURN_PORT TURN_MIN_PORT
+          TURN_MAX_PORT TURN_SECRET TURN_EXTERNAL_IP TURN_DENIED_PEER_IPS
+          MAX_UPLOAD_MB REGISTRATION_ENABLED ALLOW_PEER_TO_PEER BSFCHAT_TAG
+          COTURN_TAG BACKUP_RETENTION_DAYS BACKUP_KEEP_MIN
+          TLS_MODE TLS_CERT TLS_KEY"
+# .env is the only input: a value exported in the calling shell must not
+# stand in for one missing from the file.
+for key in $ENV_KEYS; do unset "$key"; done
+# shellcheck disable=SC2086  # deliberate: flatten the list to one line
+ENV_KEYS_FLAT=" $(echo $ENV_KEYS) "
+
+CR=$(printf '\r')
+lineno=0
+while IFS= read -r line || [ -n "$line" ]; do
+    lineno=$(( lineno + 1 ))
+    line=${line%"$CR"}
+    # Leading whitespace, then skip blanks and comments.
+    line=${line#"${line%%[![:space:]]*}"}
+    case "$line" in ''|'#'*) continue ;; esac
+    case "$line" in 'export '*) line=${line#export }; line=${line#"${line%%[![:space:]]*}"} ;; esac
+    case "$line" in
+        *=*) ;;
+        *) die ".env line $lineno is not KEY=value:
+           $line" ;;
+    esac
+    key=${line%%=*}
+    value=${line#*=}
+    case "$key" in
+        ''|[0-9]*|*[!A-Za-z0-9_]*) die ".env line $lineno: '$key' is not a valid variable name." ;;
+    esac
+    case "$value" in
+        \"*)
+            value=${value#\"}
+            case "$value" in *\"*) ;; *) die ".env line $lineno ($key): unterminated \" quote." ;; esac
+            rest=${value#*\"}; value=${value%%\"*}
+            rest=${rest%%[[:space:]]#*}
+            case "$rest" in *[![:space:]]*) die ".env line $lineno ($key): text after the closing quote." ;; esac ;;
+        \'*)
+            value=${value#\'}
+            case "$value" in *\'*) ;; *) die ".env line $lineno ($key): unterminated ' quote." ;; esac
+            rest=${value#*\'}; value=${value%%\'*}
+            rest=${rest%%[[:space:]]#*}
+            case "$rest" in *[![:space:]]*) die ".env line $lineno ($key): text after the closing quote." ;; esac ;;
+        *)
+            # Unquoted: an inline comment starts at whitespace + '#'.
+            case "$value" in *[[:space:]]#*) value=${value%%[[:space:]]#*} ;; esac
+            value=${value%"${value##*[![:space:]]}"} ;;
+    esac
+    case "$ENV_KEYS_FLAT" in
+        *" $key "*) eval "$key=\$value" ;;
+    esac
+done < .env
 
 # ---------------------------------------------------------------------------
 # Validate
 # ---------------------------------------------------------------------------
+# Every value below ends up inside a TOML string, an nginx directive, a
+# coturn option or a systemd unit, and is spliced in by sed. Each is checked
+# against what it actually is — a hostname, a port, an address — rather than
+# against a list of dangerous characters, so a |, &, quote, backslash, space
+# or ; cannot reach a template at all.
 for var in CHAT_HOST ID_HOST TURN_HOST TURN_REALM TURN_PORT \
            TURN_MIN_PORT TURN_MAX_PORT MAX_UPLOAD_MB \
            REGISTRATION_ENABLED ALLOW_PEER_TO_PEER BSFCHAT_TAG COTURN_TAG; do
     eval "val=\${$var:-}"
     [ -n "$val" ] || die "$var is empty in .env"
 done
+
+# RFC 1123 hostname: dot-separated labels of letters, digits and hyphens, each
+# 1-63 long and not starting or ending with a hyphen, 253 characters at most.
+is_hostname() {
+    h="$1"
+    [ -n "$h" ] && [ "${#h}" -le 253 ] || return 1
+    case "$h" in *[!A-Za-z0-9.-]*|.*|*.|*..*) return 1 ;; esac
+    old_ifs=$IFS; IFS=.
+    # shellcheck disable=SC2086
+    set -- $h
+    IFS=$old_ifs
+    for label in "$@"; do
+        [ "${#label}" -le 63 ] || return 1
+        case "$label" in -*|*-) return 1 ;; esac
+    done
+    return 0
+}
+is_uint() {
+    case "$1" in ''|*[!0-9]*) return 1 ;; 0) return 0 ;; 0*) return 1 ;; esac
+    [ "${#1}" -le 9 ]
+}
+is_port() { is_uint "$1" && [ "$1" -ge 1 ] && [ "$1" -le 65535 ]; }
+is_ipv4() {
+    case "$1" in *[!0-9.]*|.*|*.|*..*) return 1 ;; esac
+    old_ifs=$IFS; IFS=.
+    # shellcheck disable=SC2086
+    set -- $1
+    IFS=$old_ifs
+    [ "$#" = 4 ] || return 1
+    for octet in "$@"; do
+        is_uint "$octet" && [ "$octet" -le 255 ] || return 1
+    done
+}
+# Shape only — hex groups and colons, at least two colons, an optional
+# trailing dotted quad. coturn does the real parse; this keeps anything that
+# is not an address out of the file.
+is_ipv6() {
+    case "$1" in *[!0-9A-Fa-f:.]*|*:::*) return 1 ;; *:*:*) ;; *) return 1 ;; esac
+    [ "${#1}" -le 45 ]
+}
+is_ip() { is_ipv4 "$1" || is_ipv6 "$1"; }
+is_bool() { case "$1" in true|false) return 0 ;; *) return 1 ;; esac; }
+# A Docker tag: [A-Za-z0-9_.-], not starting with . or -, at most 128.
+is_tag() {
+    case "$1" in ''|.*|-*|*[!A-Za-z0-9_.-]*) return 1 ;; esac
+    [ "${#1}" -le 128 ]
+}
+# An absolute path made only of characters that mean nothing to nginx, sed,
+# TOML or systemd: no whitespace, quotes, ;, $, %, backslash, | or &.
+is_safe_path() {
+    case "$1" in /*) ;; *) return 1 ;; esac
+    case "$1" in *[!A-Za-z0-9._/@+:,~=-]*) return 1 ;; esac
+}
+
+for var in CHAT_HOST ID_HOST TURN_HOST TURN_REALM; do
+    eval "val=\$$var"
+    is_hostname "$val" || die "$var is not a valid hostname: $val
+         Use a plain DNS name (letters, digits, hyphens and dots), no scheme,
+         port, path, quotes or spaces."
+done
+for var in TURN_PORT TURN_MIN_PORT TURN_MAX_PORT; do
+    eval "val=\$$var"
+    is_port "$val" || die "$var must be a port number from 1 to 65535, got: $val"
+done
+is_uint "$MAX_UPLOAD_MB" && [ "$MAX_UPLOAD_MB" -ge 1 ] ||
+    die "MAX_UPLOAD_MB must be a whole number of megabytes, got: $MAX_UPLOAD_MB"
+for var in REGISTRATION_ENABLED ALLOW_PEER_TO_PEER; do
+    eval "val=\$$var"
+    is_bool "$val" || die "$var must be true or false, got: $val"
+done
+for var in BSFCHAT_TAG COTURN_TAG; do
+    eval "val=\$$var"
+    is_tag "$val" || die "$var is not a valid image tag: $val"
+done
+is_safe_path "$DEPLOY_DIR" || die "This deployment's directory contains characters that cannot be
+         written safely into the systemd unit:
+           $DEPLOY_DIR
+         Move it to a plain path such as /opt/bsfchat."
 
 case "$CHAT_HOST" in
     *example.com|*yourdomain.com|localhost)
@@ -178,12 +368,28 @@ if [ -z "${TURN_EXTERNAL_IP:-}" ]; then
          Find your public address:   curl -4 https://ifconfig.me
          then set TURN_EXTERNAL_IP in .env and re-run ./setup.sh."
 fi
-case "$TURN_EXTERNAL_IP" in
+# PUBLIC or PUBLIC/PRIVATE, coturn's own syntax. Both halves are denied as
+# relay peers in turnserver.conf, so the relay cannot be pointed at this host.
+TURN_PUBLIC_IP=${TURN_EXTERNAL_IP%%/*}
+TURN_PRIVATE_IP=${TURN_EXTERNAL_IP#*/}
+case "$TURN_PRIVATE_IP" in */*) die "TURN_EXTERNAL_IP has more than one '/': $TURN_EXTERNAL_IP" ;; esac
+is_ip "$TURN_PUBLIC_IP" && is_ip "$TURN_PRIVATE_IP" ||
+    die "TURN_EXTERNAL_IP must be an IP address, or PUBLIC/PRIVATE, got: $TURN_EXTERNAL_IP"
+case "$TURN_PUBLIC_IP" in
     10.*|127.*|192.168.*|169.254.*|172.1[6-9].*|172.2[0-9].*|172.3[01].*)
         note "WARNING: TURN_EXTERNAL_IP=$TURN_EXTERNAL_IP is a private address."
         note "         Unless this is a LAN-only deployment, relayed calls will"
         note "         not work from the internet. Use your public IP." ;;
 esac
+# Further addresses of this host to keep the relay away from (its IPv6
+# address, a floating IP): space- or comma-separated, each an address or an
+# A-B range in coturn's syntax.
+TURN_DENIED_PEER_IPS=$(printf '%s' "${TURN_DENIED_PEER_IPS:-}" | tr ',' ' ')
+for entry in $TURN_DENIED_PEER_IPS; do
+    lo=${entry%%-*}; hi=${entry#*-}
+    is_ip "$lo" && is_ip "$hi" ||
+        die "TURN_DENIED_PEER_IPS: '$entry' is not an IP address or an A-B range."
+done
 
 # TURN secret: generate rather than ship a placeholder that "works" locally
 # (matching CHANGE_ME on both sides) and fails only across real NAT.
@@ -192,6 +398,10 @@ if [ -z "${TURN_SECRET:-}" ] || [ "$TURN_SECRET" = "CHANGE_ME_TURN_SECRET" ]; th
     command -v openssl >/dev/null 2>&1 || die "TURN_SECRET is unset and openssl is not installed.
          Set TURN_SECRET in .env to 64 random hex characters."
     TURN_SECRET="$(openssl rand -hex 32)"
+    # Keep .env's owner. Under sudo the rewrite would otherwise hand the file
+    # to root, and a later `docker compose` as the operator could not read it.
+    # shellcheck disable=SC2012  # one file we name ourselves
+    env_owner=$(ls -nd .env | awk '{print $3":"$4}')
     # Replace in place, whether the key is present-but-empty or absent.
     if grep -q '^TURN_SECRET=' .env; then
         sed "s|^TURN_SECRET=.*|TURN_SECRET=$TURN_SECRET|" .env > .env.tmp && mv .env.tmp .env
@@ -199,8 +409,17 @@ if [ -z "${TURN_SECRET:-}" ] || [ "$TURN_SECRET" = "CHANGE_ME_TURN_SECRET" ]; th
         printf 'TURN_SECRET=%s\n' "$TURN_SECRET" >> .env
     fi
     chmod 600 .env
+    chown "$env_owner" .env 2>/dev/null || true
     note "Generated a new TURN_SECRET and wrote it to .env."
 fi
+# Lands inside a TOML string and a coturn option: no quotes, backslashes,
+# whitespace or sed metacharacters. `openssl rand -hex 32` is the expected
+# shape; base64 is tolerated.
+case "$TURN_SECRET" in
+    *[!A-Za-z0-9+/=_.-]*) die "TURN_SECRET may contain only letters, digits and + / = _ . -
+         Generate one with: openssl rand -hex 32" ;;
+esac
+[ "${#TURN_SECRET}" -ge 16 ] || die "TURN_SECRET is too short (${#TURN_SECRET} characters). Use: openssl rand -hex 32"
 
 if [ "$TURN_MIN_PORT" -ge "$TURN_MAX_PORT" ]; then
     die "TURN_MIN_PORT ($TURN_MIN_PORT) must be below TURN_MAX_PORT ($TURN_MAX_PORT)"
@@ -249,6 +468,101 @@ if [ "$BACKUP_RETENTION_DAYS" -gt 30 ]; then
     note "         TURN secret. If you run your own BSFChat this is your call —"
     note "         but say the real number in whatever you have told your users."
 fi
+
+# ---------------------------------------------------------------------------
+# Origin TLS
+# ---------------------------------------------------------------------------
+# TLS_MODE decides which server blocks nginx/bsfchat.conf gets, so turning
+# TLS on is a line in .env and a re-run — never an edit to the rendered file,
+# which the next ./setup.sh would silently overwrite with an HTTP-only one.
+#
+#   off          port 80 only, proxying. For getting a certificate, or for a
+#                box that is genuinely never on the internet.
+#   letsencrypt  443 for both hosts from ONE certificate covering both names,
+#                at /etc/letsencrypt/live/CHAT_HOST/ — which is where a single
+#                `certbot certonly -d CHAT_HOST -d ID_HOST` puts it. Port 80
+#                keeps the ACME path and redirects everything else.
+#   custom       as letsencrypt, but from TLS_CERT / TLS_KEY (for example a
+#                Cloudflare Origin CA certificate). One certificate for both
+#                hosts here too, so it must name both (or a wildcard).
+TLS_MODE=${TLS_MODE:-off}
+case "$TLS_MODE" in
+    off)
+        TLS_CERT=""; TLS_KEY="" ;;
+    letsencrypt)
+        # Overridable for a certbot lineage that is not named after CHAT_HOST
+        # (chat.example.com-0001, or a --cert-name you chose).
+        TLS_CERT=${TLS_CERT:-/etc/letsencrypt/live/$CHAT_HOST/fullchain.pem}
+        TLS_KEY=${TLS_KEY:-/etc/letsencrypt/live/$CHAT_HOST/privkey.pem} ;;
+    custom)
+        [ -n "${TLS_CERT:-}" ] && [ -n "${TLS_KEY:-}" ] ||
+            die "TLS_MODE=custom needs TLS_CERT and TLS_KEY in .env (absolute paths
+         to the certificate chain and private key)." ;;
+    *)
+        die "TLS_MODE must be off, letsencrypt or custom, got: $TLS_MODE" ;;
+esac
+if [ "$TLS_MODE" != off ]; then
+    for var in TLS_CERT TLS_KEY; do
+        eval "val=\$$var"
+        is_safe_path "$val" || die "$var must be an absolute path without spaces, quotes or ;, got: $val"
+    done
+    TLS_ON=1
+else
+    TLS_ON=0
+fi
+
+# Does the certificate nginx is about to be pointed at exist, and is it the
+# one for this key and these names? nginx refuses to start without the files,
+# and a reload with a broken config leaves the old one serving and says so
+# only in the journal — so find out here, where it is a sentence.
+#
+# Fatal under --check. Under a render it is a warning: rendering before the
+# certificate exists is a legitimate order of operations, installing is not.
+check_tls_files() {
+    [ "$TLS_ON" = 1 ] || return 0
+    report=die
+    [ "$CHECK_ONLY" = 1 ] || report=tls_warn
+    for f in "$TLS_CERT" "$TLS_KEY"; do
+        if [ -f "$f" ]; then
+            continue
+        fi
+        if [ "$IS_ROOT" = 0 ] && ! { [ -d "${f%/*}" ] && [ -x "${f%/*}" ]; }; then
+            # /etc/letsencrypt/live is root-only, so a non-root check cannot tell
+            # "missing" from "not allowed to look".
+            note "NOTE: cannot see $f as a non-root user; run sudo ./setup.sh --check to verify it."
+            return 0
+        fi
+        $report "TLS_MODE=$TLS_MODE, but $f does not exist.
+         nginx will refuse to load nginx/bsfchat.conf until it does.
+         For letsencrypt, issue the certificate first with TLS_MODE=off (see
+         \"Reverse Proxy\" in README.md); for custom, check TLS_CERT/TLS_KEY."
+        return 0
+    done
+    command -v openssl >/dev/null 2>&1 || return 0
+    cert_pub=$(openssl x509 -noout -pubkey -in "$TLS_CERT" 2>/dev/null) || {
+        $report "$TLS_CERT is not a PEM certificate openssl can read."; return 0; }
+    key_pub=$(openssl pkey -pubout -in "$TLS_KEY" 2>/dev/null) || {
+        $report "$TLS_KEY is not a PEM private key openssl can read."; return 0; }
+    [ "$cert_pub" = "$key_pub" ] || {
+        $report "$TLS_KEY is not the private key for $TLS_CERT."; return 0; }
+    # Names. Best effort: -ext needs OpenSSL 1.1.1. A wildcard covers exactly
+    # one label.
+    sans=$(openssl x509 -noout -ext subjectAltName -in "$TLS_CERT" 2>/dev/null |
+           tr ',' '\n' | sed -n 's/^[[:space:]]*DNS://p') || sans=""
+    [ -n "$sans" ] || return 0
+    for h in "$CHAT_HOST" "$ID_HOST"; do
+        covered=0
+        for san in $sans; do
+            [ "$san" = "$h" ] && covered=1
+            [ "$san" = "*.${h#*.}" ] && covered=1
+        done
+        [ "$covered" = 1 ] || note "WARNING: $TLS_CERT does not name $h; browsers and clients will reject it."
+    done
+    openssl x509 -noout -checkend 0 -in "$TLS_CERT" >/dev/null 2>&1 ||
+        $report "$TLS_CERT has expired."
+    return 0
+}
+tls_warn() { note "WARNING: $1"; }
 
 if [ "$CHECK_ONLY" = 1 ]; then
     for f in config/server.toml config/identity.toml \
@@ -306,6 +620,19 @@ if [ "$CHECK_ONLY" = 1 ]; then
         esac
     fi
 
+    # The rendered nginx config must match TLS_MODE: a TLS_MODE=letsencrypt
+    # .env with an HTTP-only nginx/bsfchat.conf means .env was changed and
+    # ./setup.sh was not re-run.
+    if [ "$TLS_ON" = 1 ]; then
+        grep -qF "ssl_certificate     $TLS_CERT;" nginx/bsfchat.conf ||
+            die "nginx/bsfchat.conf was not rendered for TLS_MODE=$TLS_MODE with these
+         certificate paths. Run ./setup.sh."
+    else
+        ! grep -q 'listen 443' nginx/bsfchat.conf ||
+            die "nginx/bsfchat.conf has TLS blocks but TLS_MODE=off. Run ./setup.sh."
+    fi
+    check_tls_files
+
     check_installed_nginx
     check_installed_unit
 
@@ -318,33 +645,49 @@ fi
 # ---------------------------------------------------------------------------
 # Only ${NAME} is substituted. nginx's own $host / $remote_addr variables have
 # no braces and are left untouched.
+#
+# Every value was validated above against what it is (hostname, port,
+# address, tag, safe path), so none can contain a newline or sed's |, & or \.
+# They are escaped anyway: validation is the reason this is safe, escaping is
+# what keeps it safe when somebody adds a variable and forgets to validate it.
+#
+# Templates may also carry `#@if TLS_ON` / `#@if TLS_OFF` ... `#@endif`
+# sections (not nested). The one TLS_MODE does not select is dropped whole and
+# the marker lines are removed, so the output has no trace of the other mode.
+esc() { printf '%s\n' "$1" | sed -e 's/[\\|&]/\\&/g'; }
+if [ "$TLS_ON" = 1 ]; then TLS_DROP=TLS_OFF; TLS_KEEP=TLS_ON
+else                       TLS_DROP=TLS_ON;  TLS_KEEP=TLS_OFF; fi
 render() {
     src="$1"; dst="$2"
-    sed \
-        -e "s|\${CHAT_HOST}|$CHAT_HOST|g" \
-        -e "s|\${ID_HOST}|$ID_HOST|g" \
-        -e "s|\${TURN_HOST}|$TURN_HOST|g" \
-        -e "s|\${TURN_REALM}|$TURN_REALM|g" \
-        -e "s|\${TURN_PORT}|$TURN_PORT|g" \
-        -e "s|\${TURN_MIN_PORT}|$TURN_MIN_PORT|g" \
-        -e "s|\${TURN_MAX_PORT}|$TURN_MAX_PORT|g" \
-        -e "s|\${TURN_SECRET}|$TURN_SECRET|g" \
-        -e "s|\${MAX_UPLOAD_MB}|$MAX_UPLOAD_MB|g" \
-        -e "s|\${NGINX_MAX_BODY_MB}|$NGINX_MAX_BODY_MB|g" \
-        -e "s|\${REGISTRATION_ENABLED}|$REGISTRATION_ENABLED|g" \
-        -e "s|\${ALLOW_PEER_TO_PEER}|$ALLOW_PEER_TO_PEER|g" \
-        -e "s|\${DEPLOY_DIR}|$DEPLOY_DIR|g" \
-        -e "s|\${BACKUP_RETENTION_DAYS}|$BACKUP_RETENTION_DAYS|g" \
-        -e "s|\${BACKUP_KEEP_MIN}|$BACKUP_KEEP_MIN|g" \
-        "$src" > "$dst"
+    set --
+    for var in CHAT_HOST ID_HOST TURN_HOST TURN_REALM TURN_PORT \
+               TURN_MIN_PORT TURN_MAX_PORT TURN_SECRET TURN_PUBLIC_IP \
+               TURN_PRIVATE_IP MAX_UPLOAD_MB NGINX_MAX_BODY_MB \
+               REGISTRATION_ENABLED ALLOW_PEER_TO_PEER DEPLOY_DIR \
+               BACKUP_RETENTION_DAYS BACKUP_KEEP_MIN TLS_CERT TLS_KEY; do
+        eval "val=\$$var"
+        set -- "$@" -e "s|\${$var}|$(esc "$val")|g"
+    done
+    sed -e "/^#@if $TLS_DROP\$/,/^#@endif\$/d" \
+        -e "/^#@if $TLS_KEEP\$/d" -e '/^#@endif$/d' \
+        "$@" "$src" > "$dst"
     note "wrote $dst"
 }
 
 render config/server.toml.template     config/server.toml
 render config/identity.toml.template   config/identity.toml
 render config/turnserver.conf.template config/turnserver.conf
+if [ -n "$TURN_DENIED_PEER_IPS" ]; then
+    {
+        printf '\n# From TURN_DENIED_PEER_IPS in .env: further addresses of this host.\n'
+        for entry in $TURN_DENIED_PEER_IPS; do
+            printf 'denied-peer-ip=%s\n' "$entry"
+        done
+    } >> config/turnserver.conf
+fi
 render nginx/bsfchat.conf.template     nginx/bsfchat.conf
 render systemd/bsfchat-backup.service.template systemd/bsfchat-backup.service
+check_tls_files
 
 # Rendering the file is not installing it. Say so if the two have parted.
 check_installed_nginx
@@ -361,12 +704,19 @@ check_installed_unit
 # not run as root, so the container's uid needs to be able to read them. Own
 # them by that uid and keep the group read bit; "other" gets nothing.
 #
-# Non-fatal, matching the data-directory chown below: on rootless docker or a
-# userns-remap host the mapping is different and chown correctly refuses.
+# Fatal when running as root: root that cannot chown (root_squash NFS, a
+# read-only mount) leaves containers that cannot read their config. Non-fatal
+# otherwise — the root check at the top has already established that a
+# non-root run means rootless docker or userns-remap, where the mapping is
+# different and chown correctly refuses.
 harden_config() {
     file="$1"; owner="$2"
     if chown "$owner" "$file" 2>/dev/null; then
         chmod 640 "$file"
+    elif [ "$IS_ROOT" = 1 ]; then
+        die "could not chown $file to uid $owner, even as root.
+         The container could not read it. Is this directory on a filesystem
+         that refuses chown (NFS with root_squash, a read-only mount)?"
     else
         # Fail CLOSED. The alternative — widening to 0644 so the container can
         # read it whatever uid it runs as — hands the TURN secret to every
@@ -375,13 +725,10 @@ harden_config() {
         # world-readable secret is neither.
         #
         # This branch is normal under rootless docker, where the container's
-        # root maps to the invoking user and 0600 is already correct. On a
-        # rootful host it means setup.sh was not run as root.
+        # root maps to the invoking user and 0600 is already correct.
         chmod 600 "$file"
         note "NOTE: could not chown $file to uid $owner; left it 0600 (owner only)."
-        note "      Correct for rootless docker. On a rootful host, if the"
-        note "      container exits saying it cannot read its config, run:"
-        note "        sudo chown $owner $file && sudo chmod 640 $file"
+        note "      Correct for rootless docker / userns-remap."
     fi
 }
 
@@ -425,10 +772,13 @@ chmod 700 backups 2>/dev/null || note "WARNING: could not chmod backups/ to 0700
 # write their database, media or signing keys and fail at startup with a
 # permission error that reads like a bug in the application.
 #
-# Non-fatal: on a rootless-docker or userns-remap host the mapping is
-# different and chown will (correctly) refuse.
+# Fatal as root, for the reason given at harden_config; expected to fail on a
+# rootless-docker or userns-remap host, where the mapping is different.
 if chown -R "$SERVER_UID:$SERVER_UID" data/server data/identity 2>/dev/null; then
     note "data/server and data/identity are owned by uid $SERVER_UID (the container user)."
+elif [ "$IS_ROOT" = 1 ]; then
+    die "could not chown data/server and data/identity to $SERVER_UID:$SERVER_UID, even
+         as root. The containers could not write their databases."
 else
     note "WARNING: could not chown data/server and data/identity to $SERVER_UID:$SERVER_UID."
     note "         The containers run as uid $SERVER_UID and need to write there."
@@ -483,6 +833,13 @@ case "$BSFCHAT_TAG" in
         CHANNEL_NOTE="unrecognised. Expected latest, latest-beta, main or vX.Y.Z" ;;
 esac
 
+if [ "$TLS_ON" = 1 ]; then
+    TLS_HINT=", certificate $TLS_CERT"
+else
+    TLS_HINT=": plaintext HTTP only. Get a certificate and set TLS_MODE —
+       see \"Reverse Proxy\" in README.md. Do not go live like this"
+fi
+
 cat <<EOF
 
   Done.
@@ -496,9 +853,9 @@ cat <<EOF
     1. Firewall — open ${TURN_PORT}/tcp, ${TURN_PORT}/udp and
        ${TURN_MIN_PORT}-${TURN_MAX_PORT}/udp (${RELAY_PORTS} relay ports).
     2. DNS — point ${CHAT_HOST}, ${ID_HOST} and ${TURN_HOST}
-       at this machine (${TURN_EXTERNAL_IP}).
-    3. Reverse proxy — install nginx/bsfchat.conf, then read the TLS note at
-       the top of it. Do not leave the origin on plaintext HTTP.
+       at this machine (${TURN_PUBLIC_IP}).
+    3. Reverse proxy — install nginx/bsfchat.conf (rendered with
+       TLS_MODE=${TLS_MODE}${TLS_HINT}).
        Install it; do not hand-edit the copy under /etc/nginx. A 60s
        proxy_read_timeout edited in on the box, and never reflected here,
        is what silently blinded an integration bot on /sync. Verify with:

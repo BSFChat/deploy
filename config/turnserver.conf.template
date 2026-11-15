@@ -106,8 +106,28 @@ denied-peer-ip=192.168.0.0-192.168.255.255
 denied-peer-ip=198.18.0.0-198.19.255.255
 denied-peer-ip=240.0.0.0-255.255.255.255
 denied-peer-ip=::1
+# The unspecified address, then two ranges that are IPv4 wearing an IPv6
+# coat: IPv4-mapped (::ffff:10.0.0.1 is 10.0.0.1) and the NAT64 well-known
+# prefix (64:ff9b::7f00:1 reaches 127.0.0.1 through a NAT64 gateway). Without
+# these, every IPv4 deny above can be walked around by spelling the peer in
+# IPv6.
+denied-peer-ip=::
+denied-peer-ip=::ffff:0.0.0.0-::ffff:255.255.255.255
+denied-peer-ip=64:ff9b::-64:ff9b::ffff:ffff
 denied-peer-ip=fc00::-fdff:ffff:ffff:ffff:ffff:ffff:ffff:ffff
 denied-peer-ip=fe80::-febf:ffff:ffff:ffff:ffff:ffff:ffff:ffff
+
+# This host's own public address. Every deny above is a private range, so
+# without this a registered user can relay to services on THIS machine that
+# listen on its public IP (sshd, the admin side of anything bound to
+# 0.0.0.0) with the relay's source address — i.e. from localhost's point of
+# view, from the machine itself. Rendered from TURN_EXTERNAL_IP by setup.sh;
+# both halves of a "public/private" pair are denied (the same address twice
+# when there is only one). Any further addresses this host answers on — its
+# IPv6 address, a floating IP — go in TURN_DENIED_PEER_IPS in .env and are
+# appended at the end of this file.
+denied-peer-ip=${TURN_PUBLIC_IP}
+denied-peer-ip=${TURN_PRIVATE_IP}
 
 # We only listen on plaintext 3478; without these coturn tries to bring up
 # TLS/DTLS listeners on 5349, fails for want of certificates, and buries the

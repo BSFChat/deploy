@@ -15,8 +15,17 @@
 # ===========================================================================
 #  READ THIS BEFORE GOING LIVE — origin TLS
 # ===========================================================================
-#  As shipped, this file listens on port 80 only. That is fine while you are
-#  getting a certificate, and NOT fine afterwards.
+#  TLS is switched by TLS_MODE in .env, never by editing this file: the next
+#  ./setup.sh would overwrite the edit with whatever TLS_MODE says.
+#
+#    off          port 80 only. Fine while you are getting a certificate,
+#                 NOT fine afterwards.
+#    letsencrypt  443 for both hosts from one certificate covering both
+#                 names, at /etc/letsencrypt/live/${CHAT_HOST}/. Port 80
+#                 then serves only the ACME challenge and redirects
+#                 everything else to https.
+#    custom       the same, from TLS_CERT / TLS_KEY in .env — e.g. a
+#                 Cloudflare Origin CA certificate. It must name both hosts.
 #
 #  If you put Cloudflare (or any other CDN) in front of a plaintext origin
 #  and leave its SSL/TLS mode on "Flexible", the padlock your users see is a
@@ -26,13 +35,16 @@
 #  clear text. For a product whose pitch is self-hosting and not trusting
 #  someone else's servers, that is the whole thing undone.
 #
-#  Do this instead:
-#    1. Get a certificate on the origin:
-#         sudo apt install certbot python3-certbot-nginx
-#         sudo certbot --nginx -d ${CHAT_HOST} -d ${ID_HOST}
-#       (the ACME location block below keeps webroot renewals working)
-#    2. Uncomment the TLS server blocks at the bottom of this file, and the
-#       `return 301` lines in the port-80 blocks.
+#  Do this instead (the full runbook is "Reverse Proxy" in ../README.md):
+#    1. With TLS_MODE=off installed, issue ONE certificate for both names
+#       through the ACME location below:
+#         sudo certbot certonly --webroot -w /var/www/html \
+#             -d ${CHAT_HOST} -d ${ID_HOST} \
+#             --deploy-hook 'systemctl reload nginx'
+#       Not `certbot --nginx`: that edits the installed copy of this file,
+#       which then differs from what ./setup.sh renders.
+#    2. Set TLS_MODE=letsencrypt in .env, re-run ./setup.sh, install this
+#       file again, `nginx -t`, reload.
 #    3. If you use Cloudflare, set SSL/TLS mode to **Full (strict)**.
 #       "Flexible" is never the right answer here.
 # ===========================================================================
@@ -371,6 +383,12 @@ log_format bsfchat '$remote_addr - $remote_user [$time_local] '
 # real_ip_header CF-Connecting-IP;
 # real_ip_recursive off;
 
+#@if TLS_OFF
+# ===========================================================================
+#  PLAIN HTTP (TLS_MODE=off). Set TLS_MODE in .env and re-run ./setup.sh to
+#  replace these with the TLS blocks — see the note at the top of this file.
+# ===========================================================================
+
 # --- chat server (port 80) -------------------------------------------------
 server {
     listen 80;
@@ -379,27 +397,11 @@ server {
 
     access_log /var/log/nginx/access.log bsfchat;
 
-    # Keep this reachable over plain HTTP even after you enable the redirect
-    # below, or certificate renewal breaks.
+    # certbot's webroot challenge. TLS_MODE=letsencrypt keeps this path on
+    # port 80 when everything else redirects, or renewal breaks.
     location /.well-known/acme-challenge/ {
         root /var/www/html;
     }
-
-    # Once the TLS block below is live, this server block should redirect and
-    # proxy nothing. DELETE everything from `client_max_body_size` to the end
-    # of this block and put this in its place — do not simply add it:
-    #
-    #     location / { return 301 https://$host$request_uri; }
-    #
-    # Two ways to get this wrong. Adding it while `location /` is still here
-    # is a duplicate location, and nginx refuses to load the file at all —
-    # `nginx -t` says so. The quieter one is adding the redirect and leaving
-    # the /sync block behind: `location = /_matrix/client/v3/sync` is an exact
-    # match and outranks the prefix `location /`, so every long poll would go
-    # on being served over plaintext HTTP while everything else redirected,
-    # and it would look like it was working.
-    #
-    # The ACME location above stays either way, or renewal breaks.
 
     client_max_body_size ${NGINX_MAX_BODY_MB}M;
 
@@ -496,10 +498,179 @@ server {
         root /var/www/html;
     }
 
-    # Once the TLS block below is live, REPLACE the `location /` below with:
-    #     location / { return 301 https://$host$request_uri; }
-    # Replace, not add — two `location /` blocks is a config nginx refuses to
-    # load. The ACME location above stays, or renewal breaks.
+    # No proxy_read_timeout here on purpose. The identity service has no
+    # long-poll endpoint — every route is a short OIDC request — so nginx's
+    # 60s default is correct, and raising it would only delay the moment you
+    # find out the identity container is wedged. If you ever add a blocking
+    # endpoint here, it needs its own location block and the reasoning at the
+    # top of this file applies to it.
+    location / {
+        proxy_pass http://127.0.0.1:8480;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+}
+#@endif
+
+#@if TLS_ON
+# ===========================================================================
+#  TLS (TLS_MODE=letsencrypt or custom). Both hosts share one certificate:
+#    ${TLS_CERT}
+#  so it must name both ${CHAT_HOST} and ${ID_HOST} (or be a wildcard that
+#  covers them). ./setup.sh --check verifies that the files exist, that the key
+#  matches, and which names the certificate carries.
+# ===========================================================================
+
+# --- port 80: ACME and a redirect, nothing else ---------------------------
+# Nothing is proxied over plain HTTP here — including /sync. That matters: an
+# exact-match `location = /_matrix/client/v3/sync` left behind in a port-80
+# block outranks a redirecting `location /`, and every long poll would go on
+# being served in plaintext while the rest redirected.
+server {
+    listen 80;
+    listen [::]:80;
+    server_name ${CHAT_HOST} ${ID_HOST};
+
+    access_log /var/log/nginx/access.log bsfchat;
+
+    location /.well-known/acme-challenge/ {
+        root /var/www/html;
+    }
+
+    location / {
+        return 301 https://$host$request_uri;
+    }
+}
+
+# --- chat server (443) ------------------------------------------------------
+server {
+    # `listen ... ssl http2` rather than `http2 on;`: the separate directive
+    # needs nginx 1.25.1, and Debian 12 / Ubuntu 24.04 ship older ones. Newer
+    # nginx accepts this form with a deprecation warning in `nginx -t`.
+    listen 443 ssl http2;
+    listen [::]:443 ssl http2;
+    server_name ${CHAT_HOST};
+
+    access_log /var/log/nginx/access.log bsfchat;
+
+    ssl_certificate     ${TLS_CERT};
+    ssl_certificate_key ${TLS_KEY};
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_prefer_server_ciphers off;
+
+    # HSTS at server level, so every location inherits it. No
+    # includeSubDomains: other names under this domain are not ours to
+    # commit to HTTPS-only.
+    add_header Strict-Transport-Security "max-age=31536000" always;
+
+    # Do NOT add security headers for media here. The chat server sets
+    # X-Content-Type-Options, Content-Security-Policy, X-Frame-Options,
+    # Referrer-Policy and Cross-Origin-Resource-Policy on media responses
+    # itself, with the per-response values that path needs. An `add_header`
+    # in a location REPLACES the whole inherited set rather than adding to
+    # it, so a well-meaning copy here both drops headers the app set and
+    # emits a duplicate X-Content-Type-Options, which some clients treat as
+    # malformed — and drops the HSTS header above from that location too.
+
+    client_max_body_size ${NGINX_MAX_BODY_MB}M;
+
+    # ── Proxy settings shared by both locations below ───────────────────────
+    # These live at SERVER level, not inside `location /`, because nginx
+    # inherits a directive from the ENCLOSING block — a `location = /...` does
+    # NOT inherit from `location /`. Server level is the only place that
+    # reaches both, and putting them here is what stops the long-poll location
+    # and the general one drifting apart the next time a header is added.
+    #
+    # One trap worth knowing: proxy_set_header is all-or-nothing. A location
+    # that sets a single header of its own silently loses all four inherited
+    # ones, and the chat server then sees no X-Forwarded-For at all. If you
+    # need a header on one location, repeat the whole set there.
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+
+    # Long polls and media streaming should not sit in an nginx buffer.
+    proxy_buffering off;
+    proxy_request_buffering off;
+
+    # The default for every proxied request EXCEPT the long poll, which
+    # overrides it below. Read "LONG-POLL TIMEOUTS" at the top of this file
+    # for the incident these numbers come from.
+    #
+    # Why this is scoped instead of 330s everywhere: 330s is the right answer
+    # for the one endpoint that is DESIGNED to hang, and the wrong answer for
+    # every other endpoint, where a hang means the chat server is wedged. With
+    # 330s on everything, a wedged upstream holds each arriving connection for
+    # five and a half minutes before anyone is told anything; at 120s the same
+    # failure surfaces as a 504 in two. 120s is still far above any honest
+    # request here — the slowest is a MAX_UPLOAD_MB media transfer over
+    # loopback — so in normal operation this never fires.
+    #
+    # Note this is NOT the slow-loris lever; see the header block. Client-side
+    # patience is client_header_timeout / client_body_timeout / send_timeout,
+    # left at their 60s defaults.
+    proxy_read_timeout 120s;
+    proxy_send_timeout 120s;
+
+    # ── The long poll ───────────────────────────────────────────────────────
+    # The only endpoint that needs the big timeout. Exact match: nothing else
+    # blocks server-side (the voice endpoints return immediately — the client
+    # polls them by repeating the request), and a query string does not affect
+    # location matching, so ?timeout=300000&since=... lands here.
+    #
+    # 330s = kMaxSyncTimeoutMs (300s) + 30s of margin. It MUST stay above
+    # 300s: at or below it, a poll that runs to the server's own cap is cut by
+    # nginx first and the client receives an HTML 504 instead of a sync
+    # response — the failure described at the top of this file. The margin
+    # covers writing a large response out over a slow link after the poll has
+    # already used its full budget.
+    #
+    # proxy_send_timeout is raised alongside it for symmetry rather than
+    # necessity: a /sync GET carries no request body, so nginx is never slow
+    # at sending one and this cannot fire. It is here so the pair does not
+    # look half-edited to whoever reads it next.
+    location = /_matrix/client/v3/sync {
+        # Keep this in step with the error_log line in `location /` below:
+        # since the split, uncommenting it there no longer covers /sync, and
+        # /sync is where upstream-timeout errors actually come from.
+        # error_log /var/log/nginx/error.log crit;
+
+        proxy_pass http://127.0.0.1:8448;
+        proxy_read_timeout 330s;
+        proxy_send_timeout 330s;
+    }
+
+    location / {
+        # Uncomment to keep session tokens out of the error log, at the cost of
+        # every error-level diagnostic for the chat API (413s, upstream
+        # failures and timeouts). Read "ERROR LOGGING" at the top of this file
+        # first — this is a deliberate trade, not a free win, and the real fix
+        # arrives with signed media tickets. Uncomment it in the /sync block
+        # above too, or that path keeps logging.
+        # error_log /var/log/nginx/error.log crit;
+
+        proxy_pass http://127.0.0.1:8448;
+    }
+}
+
+# --- identity service (443) -------------------------------------------------
+server {
+    listen 443 ssl http2;
+    listen [::]:443 ssl http2;
+    server_name ${ID_HOST};
+
+    access_log /var/log/nginx/access.log bsfchat;
+
+    ssl_certificate     ${TLS_CERT};
+    ssl_certificate_key ${TLS_KEY};
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_prefer_server_ciphers off;
+    add_header Strict-Transport-Security "max-age=31536000" always;
 
     # No proxy_read_timeout here on purpose. The identity service has no
     # long-poll endpoint — every route is a short OIDC request — so nginx's
@@ -516,92 +687,4 @@ server {
         proxy_set_header X-Forwarded-Proto $scheme;
     }
 }
-
-# ===========================================================================
-#  TLS server blocks — uncomment after certbot has issued the certificates.
-#  nginx will refuse to start if these are enabled before the cert files
-#  exist, which is why they ship commented out rather than active.
-# ===========================================================================
-#
-# server {
-#     listen 443 ssl;
-#     listen [::]:443 ssl;
-#     http2 on;
-#     server_name ${CHAT_HOST};
-#
-#     access_log /var/log/nginx/access.log bsfchat;
-#
-#     ssl_certificate     /etc/letsencrypt/live/${CHAT_HOST}/fullchain.pem;
-#     ssl_certificate_key /etc/letsencrypt/live/${CHAT_HOST}/privkey.pem;
-#     ssl_protocols TLSv1.2 TLSv1.3;
-#     ssl_prefer_server_ciphers off;
-#     add_header Strict-Transport-Security "max-age=31536000" always;
-#
-#     # Do NOT add security headers for media here. The chat server sets
-#     # X-Content-Type-Options, Content-Security-Policy, X-Frame-Options,
-#     # Referrer-Policy and Cross-Origin-Resource-Policy on media responses
-#     # itself, with the per-response values that path needs. An `add_header`
-#     # in a location REPLACES the whole inherited set rather than adding to
-#     # it, so a well-meaning copy here both drops headers the app set and
-#     # emits a duplicate X-Content-Type-Options, which some clients treat as
-#     # malformed. Leave media's headers to the application.
-#
-#     client_max_body_size ${NGINX_MAX_BODY_MB}M;
-#
-#     # Same split as the port-80 block above, for the same reasons. Keep the
-#     # two in step: once the redirect is live this is the block that actually
-#     # serves traffic, and a 330s that exists only in the port-80 block is a
-#     # 120s long-poll ceiling in production with nothing to show for it.
-#     proxy_http_version 1.1;
-#     proxy_set_header Host $host;
-#     proxy_set_header X-Real-IP $remote_addr;
-#     proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-#     proxy_set_header X-Forwarded-Proto $scheme;
-#     proxy_buffering off;
-#     proxy_request_buffering off;
-#     proxy_read_timeout 120s;
-#     proxy_send_timeout 120s;
-#
-#     # The long poll. 330s = kMaxSyncTimeoutMs (300s) + margin; must stay
-#     # above 300s. See "LONG-POLL TIMEOUTS" at the top of this file — and
-#     # note that behind Cloudflare the effective ceiling is ~100s regardless
-#     # of what this says.
-#     location = /_matrix/client/v3/sync {
-#         # error_log /var/log/nginx/error.log crit;
-#         proxy_pass http://127.0.0.1:8448;
-#         proxy_read_timeout 330s;
-#         proxy_send_timeout 330s;
-#     }
-#
-#     location / {
-#         # See "ERROR LOGGING" at the top of this file before enabling, and
-#         # uncomment it in the /sync block above too:
-#         # error_log /var/log/nginx/error.log crit;
-#
-#         proxy_pass http://127.0.0.1:8448;
-#     }
-# }
-#
-# server {
-#     listen 443 ssl;
-#     listen [::]:443 ssl;
-#     http2 on;
-#     server_name ${ID_HOST};
-#
-#     access_log /var/log/nginx/access.log bsfchat;
-#
-#     ssl_certificate     /etc/letsencrypt/live/${ID_HOST}/fullchain.pem;
-#     ssl_certificate_key /etc/letsencrypt/live/${ID_HOST}/privkey.pem;
-#     ssl_protocols TLSv1.2 TLSv1.3;
-#     ssl_prefer_server_ciphers off;
-#     add_header Strict-Transport-Security "max-age=31536000" always;
-#
-#     location / {
-#         proxy_pass http://127.0.0.1:8480;
-#         proxy_http_version 1.1;
-#         proxy_set_header Host $host;
-#         proxy_set_header X-Real-IP $remote_addr;
-#         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-#         proxy_set_header X-Forwarded-Proto $scheme;
-#     }
-# }
+#@endif
