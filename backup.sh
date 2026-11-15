@@ -147,6 +147,19 @@ set -eu
 # Everything this script writes is a full copy of the server's secrets.
 umask 077
 
+# Path arguments (the destination, the --verify archive) are the caller's, so
+# they resolve against the caller's directory — `cd /mnt && ./bsfchat/backup.sh
+# backups` means /mnt/backups. This script then works from its own directory,
+# where data/ and .env are; the default destination, `backups`, is relative to
+# that, i.e. the deployment's own backups/.
+CALLER_PWD=$PWD
+from_caller() {
+    case "$1" in
+        /*) printf '%s\n' "$1" ;;
+        *)  printf '%s\n' "$CALLER_PWD/$1" ;;
+    esac
+}
+
 cd "$(dirname "$0")"
 
 die() { printf '\n  ERROR: %s\n\n' "$1" >&2; exit 1; }
@@ -168,6 +181,7 @@ command -v sqlite3 >/dev/null 2>&1 || die "sqlite3 is not installed, and a copy 
 if [ "${1:-}" = "--verify" ]; then
     archive="${2:-}"
     [ -n "$archive" ] || die "Usage: ./backup.sh --verify <archive.tar.gz>"
+    archive=$(from_caller "$archive")
     [ -f "$archive" ] || die "$archive does not exist."
 
     scratch=$(mktemp -d)
@@ -246,7 +260,7 @@ while [ "$#" -gt 0 ]; do
             KEEP_MIN="$1" ;;
         --keep-min=*)          KEEP_MIN="${1#*=}" ;;
         --*)                   die "Unknown option: $1" ;;
-        *)                     DEST="$1" ;;
+        *)                     DEST=$(from_caller "$1") ;;
     esac
     shift
 done
@@ -498,9 +512,30 @@ NAME="bsfchat-$STAMP"
 STAGE="$DEST/.$NAME.partial"
 ARCHIVE="$DEST/$NAME.tar.gz"
 
+# Running as root, sqlite3 opening a live database whose -wal/-shm do not
+# exist at that moment (the server stopped cleanly, or between checkpoints on
+# a quiet one) creates them owned by root. They are normally removed again on
+# close; a run killed mid-snapshot leaves them behind, and the server (uid
+# 10001) then cannot open its own database — read-only errors that look like
+# corruption. Give any such sidecar back to the database's owner, after each
+# snapshot and from the exit trap.
+fix_sidecars() {
+    [ "$(id -u)" = 0 ] || return 0
+    for db in data/server/bsfchat.db data/identity/identity.db; do
+        [ -f "$db" ] || continue
+        # shellcheck disable=SC2012  # one file we name ourselves
+        owner=$(ls -nd "$db" | awk '{print $3":"$4}')
+        for side in "$db-wal" "$db-shm"; do
+            [ -e "$side" ] || continue
+            chown "$owner" "$side" 2>/dev/null || true
+            chmod 600 "$side" 2>/dev/null || true
+        done
+    done
+}
+
 mkdir -p "$DEST" "$STAGE/data/server" "$STAGE/data/identity"
 # shellcheck disable=SC2064
-trap "rm -rf '$STAGE'" EXIT INT TERM
+trap "fix_sidecars; rm -rf '$STAGE'" EXIT INT TERM
 
 # ---------------------------------------------------------------------------
 # Databases — online, consistent, WAL and all
@@ -512,7 +547,8 @@ snapshot() {
     src="$1"; dst="$2"
     [ -f "$src" ] || { note "skipped $src (does not exist)"; return 0; }
     sqlite3 "$src" ".timeout 30000" ".backup '$dst'" ||
-        die "sqlite3 .backup failed for $src. Nothing was written."
+        { fix_sidecars; die "sqlite3 .backup failed for $src. Nothing was written."; }
+    fix_sidecars
     # Confirm the copy is a database and not, say, 40MB of zeroes, before
     # calling this a backup.
     #
@@ -582,7 +618,7 @@ mv "$STAGE" "$DEST/$NAME"
 # .partial name does not match prune's pattern and is removed by the trap.
 PARTIAL="$DEST/.$NAME.tar.gz.partial"
 # shellcheck disable=SC2064
-trap "rm -rf '$DEST/$NAME' '$PARTIAL'" EXIT INT TERM
+trap "fix_sidecars; rm -rf '$DEST/$NAME' '$PARTIAL'" EXIT INT TERM
 
 tar czf "$PARTIAL" -C "$DEST" "$NAME"
 chmod 600 "$PARTIAL"

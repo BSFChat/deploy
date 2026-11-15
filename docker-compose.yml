@@ -60,6 +60,27 @@ x-logging: &default-logging
     max-size: "${BSFCHAT_LOG_MAX_SIZE:-10m}"
     max-file: "${BSFCHAT_LOG_MAX_FILE:-3}"
 
+# ---------------------------------------------------------------------------
+# Container hardening
+# ---------------------------------------------------------------------------
+# Every service: no-new-privileges (a setuid binary inside cannot raise
+# privileges), every capability dropped, a read-only root filesystem with a
+# tmpfs /tmp, and memory/process ceilings. The server and identity images run
+# as uid 10001 and only write under /data (a bind mount, so unaffected by
+# read_only) — they need no capability at all. coturn is covered at its
+# service.
+#
+# The limits are ceilings, not reservations, and are overridable in .env:
+# mem_limit also contains a runaway (a memory blow-up kills the one container,
+# not the host's other services), pids_limit a thread or fork storm. pids
+# counts threads: the server's worker pool grows to max_workers = 512 in
+# config/server.toml, so its ceiling sits well above that. Raise both
+# together if you raise max_workers.
+#
+# If an image update ever needs to write somewhere new, it fails at start with
+# "Read-only file system": set BSFCHAT_<SERVICE>_READ_ONLY=false in .env while
+# you report it, rather than deleting the block.
+
 services:
   server:
     image: ghcr.io/bsfchat/server:${BSFCHAT_TAG:-latest}
@@ -71,6 +92,15 @@ services:
     volumes:
       - ./data/server:/data
       - ./config/server.toml:/etc/bsfchat/server.toml:ro
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    read_only: ${BSFCHAT_SERVER_READ_ONLY:-true}
+    tmpfs:
+      - /tmp
+    mem_limit: ${BSFCHAT_SERVER_MEM_LIMIT:-1g}
+    pids_limit: ${BSFCHAT_SERVER_PIDS_LIMIT:-1024}
     # No healthcheck here on purpose: the image ships its own, which curls
     # GET /_matrix/client/versions. The probe this block used to hold only
     # opened a TCP connection, which a wedged server with every worker
@@ -87,6 +117,15 @@ services:
     volumes:
       - ./data/identity:/data
       - ./config/identity.toml:/etc/bsfchat/identity.toml:ro
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    read_only: ${BSFCHAT_IDENTITY_READ_ONLY:-true}
+    tmpfs:
+      - /tmp
+    mem_limit: ${BSFCHAT_IDENTITY_MEM_LIMIT:-256m}
+    pids_limit: ${BSFCHAT_IDENTITY_PIDS_LIMIT:-256}
     # As above: the image's own healthcheck requests
     # /.well-known/openid-configuration, which goes through the router.
 
@@ -124,6 +163,30 @@ services:
     network_mode: host
     volumes:
       - ./config/turnserver.conf:/etc/coturn/turnserver.conf:ro
+    # Hardening, see the top of this file. coturn runs as nobody and with the
+    # default TURN_PORT (3478) binds nothing below 1024, so it needs no
+    # capability to run. NET_BIND_SERVICE is kept in the bounding set anyway:
+    # it lets a TURN_PORT below 1024 work, and a binary carrying it as a file
+    # capability cannot be exec'd at all if the bounding set lacks it. With
+    # no-new-privileges a file capability is never actually gained.
+    #
+    # tmpfs: /tmp and /var/tmp take coturn's own log file (see the logging
+    # note above — it is now also bounded by the container's memory), and
+    # /var/lib/coturn its default SQLite user database, which nothing here
+    # uses (use-auth-secret) but coturn opens anyway.
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_BIND_SERVICE
+    read_only: ${BSFCHAT_COTURN_READ_ONLY:-true}
+    tmpfs:
+      - /tmp
+      - /var/tmp
+      - /var/lib/coturn
+    mem_limit: ${BSFCHAT_COTURN_MEM_LIMIT:-256m}
+    pids_limit: ${BSFCHAT_COTURN_PIDS_LIMIT:-256}
     # The image runs as nobody:nogroup (65534), not root. ./setup.sh chowns the
     # rendered turnserver.conf to that uid and gives it mode 0640, because the
     # file now carries the TURN shared secret. If coturn exits complaining it
