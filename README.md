@@ -910,18 +910,39 @@ docker compose down
 # 2. Keep what is there now. This is your undo, and restores go wrong.
 mv data data.before-restore-$(date -u +%Y%m%dT%H%M%SZ)
 
-# 3. Unpack.
-tar xzf /path/to/bsfchat-<stamp>.tar.gz -C /tmp
-mv /tmp/bsfchat-<stamp>/data ./data
+# 3. Unpack into a private scratch directory NEXT TO data/, not /tmp: it is a
+#    plaintext copy of everything, /tmp may be shared or RAM-backed, and on
+#    the same filesystem the mv below is a rename rather than a copy of all
+#    the media.
+RESTORE=$(mktemp -d ./.restore.XXXXXX)      # 0700
+tar xzf /path/to/bsfchat-<stamp>.tar.gz -C "$RESTORE"
+mv "$RESTORE"/bsfchat-<stamp>/data ./data
 
 # 4. .env. If you are restoring onto the SAME host, keep the .env you have.
-#    If this is a new host, or .env is gone, take the one in the archive —
-#    TURN_SECRET must match what the restored database's clients expect, and
-#    CHAT_HOST is baked into every user ID and cannot be changed.
-#    cp /tmp/bsfchat-<stamp>/.env ./.env
+#    If this is a new host, or .env is gone, start from the one in the
+#    archive — it carries CHAT_HOST, which is baked into every user ID and
+#    cannot be changed — and then FIX WHAT BELONGS TO THE OLD HOST:
+#      cp "$RESTORE"/bsfchat-<stamp>/.env ./.env
+#      $EDITOR .env
+#        TURN_EXTERNAL_IP      this machine's public IP (curl -4 https://ifconfig.me).
+#                              The old host's address makes every relayed
+#                              call fail silently.
+#        TURN_DENIED_PEER_IPS  this machine's other addresses, not the old one's.
+#        TLS_MODE / TLS_CERT / TLS_KEY
+#                              /etc/letsencrypt is not in the archive. Start
+#                              at TLS_MODE=off and re-issue (see "Reverse
+#                              Proxy"), or copy your custom cert across.
+#    Then repoint DNS for CHAT_HOST, ID_HOST and TURN_HOST at this machine.
+#    TURN_SECRET does NOT have to survive: TURN credentials are minted per
+#    request and nothing in the database depends on the secret, only the
+#    two rendered configs, and step 5 renders both from the same .env. Keep
+#    it or rotate it (rotate if the archive may have leaked).
 
-# 5. Re-render the configs and fix ownership and modes for this host.
-./setup.sh
+# 5. Re-render the configs and fix ownership and modes for this host, then
+#    delete the scratch copy — it still holds .env and the archive's
+#    timestamp file, and nothing expires it.
+sudo ./setup.sh
+rm -rf "$RESTORE"
 
 # 6. Start, and watch the first start: schema migrations run forward here if
 #    the archive predates your current image.
@@ -938,8 +959,10 @@ curl -s http://127.0.0.1:8480/.well-known/openid-configuration | jq .
 
 Three things that bite:
 
-- **The restored database has no `-wal`/`-shm` beside it.** That is correct —
-  `sqlite3 .backup` produces a checkpointed file. Do not go looking for them.
+- **The restored database may have an empty `-wal` and a `-shm` beside it.**
+  That is correct — `sqlite3 .backup` produces a checkpointed file and the
+  0-byte `-wal` is left by the integrity check run on the snapshot (see the
+  comment in `backup.sh`). Neither holds data.
 - **Schema migrations are forward-only.** Restoring an old archive under a
   newer image migrates it forward on first start and there is no way back, so
   step 2 matters. Restoring a *newer* archive under an older image is refused
