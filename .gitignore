@@ -31,3 +31,5 @@ backups/
 *.swp
 *~
 .DS_Store
+# Scratch unpack dir from the README restore steps (plaintext copy of a backup).
+.restore.*/
