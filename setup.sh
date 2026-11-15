@@ -438,9 +438,10 @@ NGINX_MAX_BODY_MB=$(( MAX_UPLOAD_MB + 8 ))
 
 # How long the nightly backup keeps its archives. Defaulted rather than
 # required, so an existing .env from before this setting existed still renders
-# — but defaulted to the number the privacy policy states, not to something
-# permissive, because the unit rendered from it is what makes that sentence
-# true.
+# — but defaulted to the thirty days bsfchat.com/privacy names as its
+# intention (it currently says backups have no automatic expiry), not to
+# something permissive, because the unit rendered from it is what makes that
+# intention true.
 BACKUP_RETENTION_DAYS=${BACKUP_RETENTION_DAYS:-30}
 case "$BACKUP_RETENTION_DAYS" in
     ''|*[!0-9]*) die "BACKUP_RETENTION_DAYS must be a whole number of days, got:
@@ -463,7 +464,7 @@ if [ "$BACKUP_KEEP_MIN" -gt 0 ]; then
 fi
 if [ "$BACKUP_RETENTION_DAYS" -gt 30 ]; then
     note "WARNING: BACKUP_RETENTION_DAYS=$BACKUP_RETENTION_DAYS, but bsfchat.com/privacy"
-    note "         states thirty days. Every archive is a complete plaintext copy"
+    note "         names thirty days as its intended period. Every archive is a complete plaintext copy"
     note "         of every message on this server, the OIDC signing key and the"
     note "         TURN secret. If you run your own BSFChat this is your call —"
     note "         but say the real number in whatever you have told your users."
@@ -873,8 +874,9 @@ cat <<EOF
            logrotate/nginx                   -> /etc/logrotate.d/nginx
            systemd/bsfchat-backup.service    -> /etc/systemd/system/
            systemd/bsfchat-backup.timer      -> /etc/systemd/system/
-       Backups are kept ${BACKUP_RETENTION_DAYS} days, nginx logs 14. Those two numbers are
-       in bsfchat.com/privacy; if you change them, change what you have told
-       your users.
+       Backups are kept ${BACKUP_RETENTION_DAYS} days, nginx logs 14. bsfchat.com/privacy
+       names 30 and 14 as intended periods and says neither is enforced yet;
+       these units are what enforce them. If you change them, change what you
+       have told your users.
 
 EOF

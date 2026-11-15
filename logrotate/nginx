@@ -25,7 +25,7 @@
 #  Why this is a security control and not housekeeping
 # ---------------------------------------------------------------------------
 #  Rotation here bounds how long a leaked credential stays on disk, which is
-#  why the period is in the privacy policy rather than in a tuning guide.
+#  why the period belongs in the privacy policy rather than in a tuning guide.
 #
 #  The `bsfchat` log format in nginx/bsfchat.conf.template keeps session
 #  tokens out of the ACCESS log. Nothing keeps them out of the ERROR log:
@@ -49,7 +49,9 @@
 
 /var/log/nginx/*.log {
     # ----------------------------------------------------------------------
-    # The retention period. 14 days, stated in the privacy policy.
+    # The retention period. 14 days: bsfchat.com/privacy (section 9) names
+    # fourteen days as the intention and says it is not yet enforced. This
+    # file, installed, is what enforces it.
     # ----------------------------------------------------------------------
     # `daily` + `rotate 14` is the period. `maxage 14` is not redundant with
     # it: `rotate` counts rotations, not days, so if logrotate does not run

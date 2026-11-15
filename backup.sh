@@ -85,9 +85,10 @@
 # ---------------------------------------------------------------------------
 # Retention
 # ---------------------------------------------------------------------------
-# --prune-older-than exists because the privacy policy states a retention
-# period for backups, and a stated period that nothing enforces is worse than
-# no statement at all. It is a flag rather than a `find -delete` in a systemd
+# --prune-older-than exists because the privacy policy names a retention
+# period for backups — thirty days, as an intention it says is not yet
+# enforced — and a stated period that nothing enforces is worse than no
+# statement at all. It is a flag rather than a `find -delete` in a systemd
 # unit so that the thing which deletes your only copy of every message on the
 # server is reviewable, has a --dry-run, and lives next to the code that
 # decides what an archive is called.

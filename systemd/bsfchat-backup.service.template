@@ -73,8 +73,10 @@ TimeoutStartSec=3600
 
 # RETENTION RUNS FIRST, BEFORE THE BACKUP. This looks backwards and is not:
 #
-#   * retention is a privacy obligation. The privacy policy states a period,
-#     so enforcement must not be conditional on tonight's backup succeeding.
+#   * retention is a privacy obligation. The privacy policy names a period
+#     (thirty days, today stated as an intention it does not yet enforce —
+#     this unit is the enforcement), so it must not be conditional on
+#     tonight's backup succeeding.
 #     Pruning afterwards means a backup that fails for a month silently stops
 #     deleting anything and the deployment holds archives past the period it
 #     committed to, with nothing saying so.

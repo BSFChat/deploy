@@ -973,8 +973,11 @@ Three things that bite:
 
 ## Retention and rotation
 
-Two periods, and both of them are in the privacy policy at
-bsfchat.com/privacy:
+Two periods. bsfchat.com/privacy (section 9) names both — but as
+*intentions*: today it says nginx logs are "rotated on a default schedule we
+have not verified" and that backups have "no automatic schedule and no
+automatic expiry". This section is what makes them enforced; the policy
+says so only once it is installed:
 
 | What | Period | Enforced by |
 | --- | --- | --- |
@@ -988,7 +991,7 @@ night is not something a config script should switch on behind your back. Until
 you work through this section, this deployment keeps logs on whatever schedule
 the nginx package set and takes **no backups at all**.
 
-If you change either number, change the policy too. A policy that states a
+If you change either number, change what your policy says too. A policy that states a
 retention period it does not implement is the specific failure that document
 exists to avoid.
 
