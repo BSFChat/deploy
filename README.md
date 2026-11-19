@@ -431,7 +431,8 @@ STUN server is involved and nothing about your calls leaves your box.
 `setup.sh` generates the shared secret with `openssl rand -hex 32` and writes
 it to `.env`; compose passes it to coturn and renders it into
 `config/server.toml`. The server then hands clients short-lived credentials
-derived from it (`turn_ttl`, default 3600s) — there is no static TURN
+derived from it (`turn_ttl`, default 86400s: a call keeps the credential it
+started with, so a shorter lifetime drops relayed calls when it runs out) — there is no static TURN
 username or password to manage, and no placeholder that "works" until you hit
 a real NAT.
 
@@ -458,7 +459,17 @@ port per (peer connection x TURN URI), and two TURN URIs are advertised
 A range of a few dozen ports is exhausted by a single small call, after which
 allocations fail and calls silently never connect. `total-quota` and
 `user-quota` in `config/turnserver.conf.template` stop one client eating the
-range.
+range: `user-quota=24` carries one client through a full call at the server's
+default cap of 10 participants (9 peers x 2 URIs = 18, plus headroom), and
+`total-quota` is rendered as three quarters of the relay range.
+
+### Call size
+
+`default_max_participants = 10` in `config/server.toml` caps a voice channel
+that sets no limit of its own (`0` = unlimited); a channel's own maximum, set
+in the client, wins. Calls are a full mesh — every participant sends to every
+other — which gives out at about 6-8 cameras, so treat 10 as a ceiling. If you
+raise it, raise `user-quota` to at least `2 x (N - 1)` plus headroom.
 
 Adjust with `TURN_MIN_PORT` / `TURN_MAX_PORT` in `.env` — `setup.sh` warns if
 you shrink the range below 500 ports, and prints the exact firewall rules to
@@ -679,47 +690,89 @@ you do. Out of date in each direction:
   to somebody else, who can then forge `X-Forwarded-For`. This is the direction
   that matters and the only thing that catches it is the date.
 
+## Link previews
+
+The chat server fetches link previews itself (`GET
+/_matrix/media/v3/preview_url`), so the people reading a channel never
+contact the linked site — it sees this host instead. Every fetch is held to
+strict rules: http(s) on ports 80/443 only, no private, loopback, link-local
+or other reserved address after DNS and after each redirect, size and time
+caps, and per-account rate limits. The one address the built-in rules cannot
+know is this host's own public one, so `setup.sh` renders
+`url_preview_ip_denylist` in `[media]` from `TURN_EXTERNAL_IP` (both halves)
+and the single addresses in `TURN_DENIED_PEER_IPS`. Add any other address of
+this host or its network by hand to `config/server.toml.template`.
+
+The other `url_preview_*` keys are listed, commented with their defaults, in
+the template; `server/docs/url-previews.md` explains each. Set
+`url_preview_enabled = false` to turn previews off for everyone. Preview
+images are stored as ordinary media and reaped about two days after the
+cached preview expires.
+
 ## Push notifications
 
-Off by default, because nothing in `docker-compose.yml` provides a push
-gateway. Turning it on means running one (sygnal or equivalent, holding your
-FCM/APNs credentials) and then telling this server that it, and only it, is an
-acceptable destination.
+On by default, for the official apps. `PUSH_ENABLED=true` in `.env` renders:
 
-That allowlist is a security control, not a convenience setting.
-`POST /_matrix/client/v3/pushers/set` is the one endpoint where an ordinary
-user hands the server a URL and the server then makes outbound POSTs carrying
-message data to it. With no allowlist that is a self-serve exfiltration feed
-and a server-side request forgery primitive in the same request.
+```toml
+[push]
+enabled = true
+allowed_gateway_prefixes = ["https://push.bsfchat.com/"]
+```
 
-So an **empty `allowed_gateway_prefixes` now means no gateway is permitted**,
-not "any gateway". If `push.enabled` is true with an empty list the server logs
-an error and disables push. It still starts — an upgrade must not brick a
-deployment over a key that did not exist in the previous release — but push
-will not work until the list is set.
+**Why that gateway.** The BSFChat apps on the App Store and Google Play get
+notifications through BSFChat's push gateway, `push.bsfchat.com` (Sygnal),
+which holds the Firebase Cloud Messaging and Apple Push Notification
+credentials for those apps. Those credentials are what lets anything reach
+the official apps while they are closed, so a gateway of your own cannot
+notify them. With the gateway allowed, your server POSTs each notification
+there, it goes to Google or Apple, and from them to the phone. Without it,
+the app shows "does not allow this push gateway" and notifies only while it
+is open; Android users can turn on a background connection instead (Settings
+→ Notifications), which keeps a connection to your server open and uses no
+Google service.
+
+Set `PUSH_ENABLED=false` and re-run `sudo ./setup.sh` to turn push off. Your
+server then never contacts the gateway.
+
+**What a notification carries.** Each device chooses, within a ceiling you
+set:
+
+| Tier | Asked for when | Reaches the gateway and Google/Apple |
+| --- | --- | --- |
+| `event_id_only` | **default** | room id, event id, unread count, priority. No sender, no room name, no text. |
+| `names` | the user turns on "Show sender and room names in notifications" | the above, plus event type, sender id, sender display name and room name. **Never** the message text. |
+| `full` | never, by the official apps | the message text too. |
+
+Room ids look like `!opaque:your.server.name`, so your server's name is
+visible to the gateway and to Google/Apple in every tier, as is each device's
+push token.
 
 | Setting | Default | What it does |
 | --- | --- | --- |
-| `enabled` | `false` | Master switch. |
-| `allowed_gateway_prefixes` | *(empty — nothing permitted)* | URL prefixes a client may register. Matched on scheme + host + port and then on a path-segment boundary, so `https://push.example.org` does **not** also authorise `https://push.example.org.attacker.tld/`. |
+| `enabled` | `true` (from `PUSH_ENABLED`) | Master switch. |
+| `allowed_gateway_prefixes` | `["https://push.bsfchat.com/"]` in this template; empty (nothing permitted) in the server itself | URL prefixes a client may register. Matched on scheme + host + port and then on a path-segment boundary, so `https://push.example.org` does **not** also authorise `https://push.example.org.attacker.tld/`. |
+| `default_payload` | `"event_id_only"` | The tier a device that does not ask gets. |
+| `max_payload` | unset = `"names"` | The most a device may ask for. A higher request is refused at registration and the app falls back to `event_id_only`. Set `"event_id_only"` to keep names out of every notification from this server, even for users who opted in. |
 | `allow_internal_gateway` | `false` | Whether a gateway resolving to a private, loopback, link-local or otherwise internal address is allowed at all. |
-| `default_payload` | `"event_id_only"` | What goes in the notification. `"full"` sends message bodies to the gateway operator. |
 
-Two things to get right:
+**The allowlist is a security control, not a convenience setting.**
+`POST /_matrix/client/v3/pushers/set` is the one endpoint where an ordinary
+user hands the server a URL and the server then makes outbound POSTs carrying
+notification data to it. With no allowlist that is a self-serve exfiltration
+feed and a server-side request forgery primitive in the same request. So an
+**empty `allowed_gateway_prefixes` means no gateway is permitted**, not "any
+gateway": with `enabled = true` and an empty list the server logs an error and
+disables push.
 
-**A gateway inside this compose file needs both settings.** The internal-address
-check applies *on top of* the allowlist, not only when the allowlist is empty —
-so listing `http://sygnal:5000/...` is not sufficient on its own. You also need
-`allow_internal_gateway = true`. That check was rewritten after seven ways round
-it were found (`0177.0.0.1`, `0x7f.0.0.1`, `127.1`, `localhost.`, IPv4-mapped
-IPv6 among them), so do not expect a clever spelling to work as a shortcut —
-set the flag.
-
-**`default_payload = "full"` sends message text off your server.** Whoever runs
-the gateway sees it, and so does Google or Apple downstream. `event_id_only`
-sends an identifier and lets the client fetch the message itself over its own
-authenticated connection. Change it only if you run the gateway and have
-decided you are comfortable with that.
+**Running your own gateway** (Sygnal or equivalent) only makes sense for app
+builds of your own, signed with your own FCM/APNs credentials. Add its prefix
+to the list. A gateway inside this compose file needs `allow_internal_gateway
+= true` as well — the internal-address check applies *on top of* the
+allowlist, so listing `http://sygnal:5000/...` is not sufficient on its own,
+and no clever spelling of a loopback address gets past it. `max_payload =
+"full"` sends message text off your server to whoever runs the gateway and to
+Google or Apple downstream; set it only for a gateway you run and are
+comfortable with that.
 
 ## Access logs
 

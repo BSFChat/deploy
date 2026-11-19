@@ -192,7 +192,7 @@ fi
 ENV_KEYS="CHAT_HOST ID_HOST TURN_HOST TURN_REALM TURN_PORT TURN_MIN_PORT
           TURN_MAX_PORT TURN_SECRET TURN_EXTERNAL_IP TURN_DENIED_PEER_IPS
           MAX_UPLOAD_MB REGISTRATION_ENABLED ALLOW_PEER_TO_PEER BSFCHAT_TAG
-          BSFCHAT_SERVER_TAG BSFCHAT_IDENTITY_TAG
+          BSFCHAT_SERVER_TAG BSFCHAT_IDENTITY_TAG PUSH_ENABLED
           COTURN_TAG BACKUP_RETENTION_DAYS BACKUP_KEEP_MIN
           TLS_MODE TLS_CERT TLS_KEY"
 # .env is the only input: a value exported in the calling shell must not
@@ -323,7 +323,10 @@ for var in TURN_PORT TURN_MIN_PORT TURN_MAX_PORT; do
 done
 is_uint "$MAX_UPLOAD_MB" && [ "$MAX_UPLOAD_MB" -ge 1 ] ||
     die "MAX_UPLOAD_MB must be a whole number of megabytes, got: $MAX_UPLOAD_MB"
-for var in REGISTRATION_ENABLED ALLOW_PEER_TO_PEER; do
+# Defaulted rather than required, so an .env from before this setting existed
+# still renders: on, allowing only BSFChat's gateway (see server.toml).
+PUSH_ENABLED=${PUSH_ENABLED:-true}
+for var in REGISTRATION_ENABLED ALLOW_PEER_TO_PEER PUSH_ENABLED; do
     eval "val=\$$var"
     is_bool "$val" || die "$var must be true or false, got: $val"
 done
@@ -404,6 +407,20 @@ for entry in $TURN_DENIED_PEER_IPS; do
         die "TURN_DENIED_PEER_IPS: '$entry' is not an IP address or an A-B range."
 done
 
+# The chat server's link-preview fetcher must not be pointed back at this
+# host through its own public address, which no built-in rule can know. The
+# same addresses the relay is kept away from: TURN_EXTERNAL_IP (both halves)
+# and the single addresses in TURN_DENIED_PEER_IPS (an A-B range has no CIDR
+# form here; list such hosts individually if they matter). Rendered as the
+# body of a TOML array.
+URL_PREVIEW_IP_DENYLIST="\"$TURN_PUBLIC_IP\""
+[ "$TURN_PRIVATE_IP" = "$TURN_PUBLIC_IP" ] ||
+    URL_PREVIEW_IP_DENYLIST="$URL_PREVIEW_IP_DENYLIST, \"$TURN_PRIVATE_IP\""
+for entry in $TURN_DENIED_PEER_IPS; do
+    case "$entry" in *-*) continue ;; esac
+    URL_PREVIEW_IP_DENYLIST="$URL_PREVIEW_IP_DENYLIST, \"$entry\""
+done
+
 # TURN secret: generate rather than ship a placeholder that "works" locally
 # (matching CHANGE_ME on both sides) and fails only across real NAT.
 if [ -z "${TURN_SECRET:-}" ] || [ "$TURN_SECRET" = "CHANGE_ME_TURN_SECRET" ]; then
@@ -438,6 +455,10 @@ if [ "$TURN_MIN_PORT" -ge "$TURN_MAX_PORT" ]; then
     die "TURN_MIN_PORT ($TURN_MIN_PORT) must be below TURN_MAX_PORT ($TURN_MAX_PORT)"
 fi
 RELAY_PORTS=$(( TURN_MAX_PORT - TURN_MIN_PORT + 1 ))
+# coturn's server-wide allocation cap, from the range: three quarters of it,
+# so one flood of allocations hits the quota (a clean 486 to the client)
+# before it exhausts every port. 1500 for the default 2001-port range.
+TURN_TOTAL_QUOTA=$(( RELAY_PORTS * 3 / 4 ))
 if [ "$RELAY_PORTS" -lt 500 ]; then
     note "WARNING: only $RELAY_PORTS relay ports configured."
     note "         A call of N people needs N*(N-1)*2 of them; a 5-way call"
@@ -677,7 +698,8 @@ render() {
     for var in CHAT_HOST ID_HOST TURN_HOST TURN_REALM TURN_PORT \
                TURN_MIN_PORT TURN_MAX_PORT TURN_SECRET TURN_PUBLIC_IP \
                TURN_PRIVATE_IP MAX_UPLOAD_MB NGINX_MAX_BODY_MB \
-               REGISTRATION_ENABLED ALLOW_PEER_TO_PEER DEPLOY_DIR \
+               REGISTRATION_ENABLED ALLOW_PEER_TO_PEER PUSH_ENABLED \
+               URL_PREVIEW_IP_DENYLIST TURN_TOTAL_QUOTA DEPLOY_DIR \
                BACKUP_RETENTION_DAYS BACKUP_KEEP_MIN TLS_CERT TLS_KEY; do
         eval "val=\$$var"
         set -- "$@" -e "s|\${$var}|$(esc "$val")|g"

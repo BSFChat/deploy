@@ -67,11 +67,22 @@ min-port=${TURN_MIN_PORT}
 max-port=${TURN_MAX_PORT}
 
 # Backstops so one abusive client cannot exhaust the range for everyone.
-# total-quota is server-wide simultaneous allocations; user-quota is per
-# credential. 16 covers a 9-way mesh call (8 peers x 2 URIs) with the
-# ephemeral username a single client is issued.
-total-quota=1500
-user-quota=16
+#
+# user-quota is simultaneous allocations per credential, i.e. per client: the
+# chat server issues each client its own ephemeral username. In a full-mesh
+# call a client holds one allocation per other participant per TURN URI, and
+# two URIs are advertised (udp + tcp). The server's default cap is 10
+# participants (default_max_participants in server.toml), so a full call is
+# 9 peers x 2 = 18 allocations for each client, plus headroom for the brief
+# overlap while a connection is rebuilt (an ICE restart, a credential
+# refresh) -> 24. The old 16 could not carry a full call of 10. If you raise
+# default_max_participants, raise this to at least 2 x (N - 1) plus headroom.
+#
+# total-quota is server-wide simultaneous allocations, rendered by setup.sh as
+# three quarters of the min-port..max-port range (1500 for the default range),
+# so a flood hits the quota before it exhausts the ports.
+total-quota=${TURN_TOTAL_QUOTA}
+user-quota=24
 
 # Only ever hand out UDP relay endpoints. Clients may still *reach* us over
 # TCP (turn:...?transport=tcp above) — this only forbids the relayed leg

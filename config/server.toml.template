@@ -37,6 +37,29 @@ path = "/data/media/"
 # uploads fail at the proxy with a 413 that the server never sees.
 max_upload_size_mb = ${MAX_UPLOAD_MB}
 
+# Link previews. The SERVER fetches a linked page (and its og:image) so the
+# readers' devices do not: the linked site sees this host, not your users.
+# Every fetch is held to strict SSRF rules — no private, loopback, link-local
+# or other reserved address, after DNS and after each redirect — but the
+# built-in rules cannot know this host's own PUBLIC address, so it is added
+# here from TURN_EXTERNAL_IP (and TURN_DENIED_PEER_IPS) in .env. Without it a
+# link to http://<this host's public IP>/ makes the server fetch from itself
+# through its public interface. A malformed entry stops startup.
+url_preview_ip_denylist = [${URL_PREVIEW_IP_DENYLIST}]
+# The other url_preview_* keys, with their defaults (server/docs/url-previews.md):
+# url_preview_enabled = true                  # false: clients show no previews
+# url_preview_max_bytes = 1048576             # HTML read cap
+# url_preview_image_max_bytes = 5242880       # og:image cap
+# url_preview_timeout_seconds = 8             # one deadline for page + image
+# url_preview_allowed_ports = [80, 443]
+# url_preview_user_agent = ""                 # "" = BSFChat-URL-Preview/<version>
+# url_preview_rate_per_minute = 30            # cache misses, per account
+# url_preview_max_concurrent = 8              # in flight, server-wide
+# url_preview_max_concurrent_per_account = 2
+# url_preview_image_bytes_per_account_per_day = 209715200   # 0 = never store images
+# Preview images are stored as ordinary media (counted against no user) and
+# reaped about 48 hours after the cached preview is pruned.
+
 [auth]
 registration_enabled = ${REGISTRATION_ENABLED}
 
@@ -167,8 +190,18 @@ turn_uri = [
 # .env, the same value coturn is started with — they cannot drift, and there
 # is no placeholder here that "works" locally and fails across real NAT.
 turn_secret = "${TURN_SECRET}"
-# How long issued TURN credentials stay valid, in seconds.
-turn_ttl = 3600
+# How long issued TURN credentials stay valid, in seconds. A day: a peer
+# connection keeps the credential it was opened with, so a short lifetime
+# drops every relayed call when it runs out (an hour used to cut calls about
+# hourly). The server's own default is the same.
+turn_ttl = 86400
+
+# Participant cap for a voice channel that sets none of its own (0 means
+# unlimited). Calls are a full mesh — every participant sends to every other —
+# and that gives out at about 6-8 cameras, so 10 is a ceiling, not a target.
+# A channel's own max_participants, set in the client, overrides this. If you
+# raise it, raise user-quota in config/turnserver.conf.template to match.
+default_max_participants = 10
 
 # Allow direct peer-to-peer as a fallback. Peers learn each other's IP, which
 # is normal for a Discord/Teamspeak-style chat and avoids paying relay
@@ -188,24 +221,39 @@ allow_local_accounts = true
 # ---------------------------------------------------------------------------
 # Push notifications
 # ---------------------------------------------------------------------------
-# Nothing in docker-compose.yml provides a push gateway, so this ships off.
+# PUSH_ENABLED in .env (default true). README.md, "Push notifications", has
+# the details.
 #
-# Read the enabled = false comment before turning it on: /pushers/set is the
-# one endpoint where an ordinary user hands this server a URL and this server
-# then POSTs message data to it, which makes the allowlist a security control
-# rather than a convenience. README.md, "Push notifications", has the rest —
-# in particular why a gateway running inside this compose file needs TWO
-# settings, not one.
-
+# The official BSFChat apps on the App Store and Google Play deliver
+# notifications through BSFChat's gateway at push.bsfchat.com, which holds the
+# Firebase (Android) and APNs (iOS) credentials for those apps. Nobody else's
+# gateway can reach them, so allowing that one gateway is what gives your users
+# notifications while the app is closed. Without it the apps notify only while
+# open (Android users can turn on a background connection instead).
+#
+# The allowlist is a security control: /pushers/set is the one endpoint where
+# a user names a URL that this server then POSTs notification data to, so only
+# the gateways listed here are accepted. An empty list means none.
 [push]
-# No push gateway is deployed. Push notifications are off.
-# To enable: run sygnal (or equivalent), then set enabled = true and point
-# allowed_gateway_prefixes at it. An empty allowlist means NO gateway is
-# permitted — the server logs an error and disables push — because
-# /pushers/set is the one endpoint where a user names a URL this server
-# POSTs message data to.
-enabled = false
+enabled = ${PUSH_ENABLED}
+allowed_gateway_prefixes = ["https://push.bsfchat.com/"]
 
-# allowed_gateway_prefixes = ["https://push.${CHAT_HOST}/_matrix/push/v1/"]
-# allow_internal_gateway = false   # true if sygnal runs inside compose
-# default_payload = "event_id_only"  # "full" sends message bodies to the gateway
+# What a notification carries. The apps ask per device:
+#   "event_id_only"  the default: room id, event id, unread count. No sender,
+#                    no room name, no text.
+#   "names"          only if the user turns on "Show sender and room names in
+#                    notifications": adds the sender's id and display name and
+#                    the room name. Never the message text.
+#   "full"           the message text too. The official apps never ask for it.
+# default_payload is what a device that does not say gets; max_payload is the
+# most any device may ask for (a request above it is refused, and the app
+# falls back to event_id_only). Unset, max_payload is "names". Set
+# max_payload = "event_id_only" to keep names off this server's
+# notifications even for users who opt in.
+# default_payload = "event_id_only"
+# max_payload = "names"
+
+# Running your own gateway instead (Sygnal) means your own FCM/APNs
+# credentials, which work only for your own app builds. If it runs inside
+# this compose file it also needs allow_internal_gateway = true.
+# allow_internal_gateway = false
