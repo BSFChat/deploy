@@ -162,13 +162,12 @@
 #
 #  Three things to know:
 #
-#   1. The map already lists `mt=` alongside `access_token=`. The
-#      token-out-of-URL work replaces ?access_token= with a short-lived
-#      ticket in a second query parameter — a smaller exposure, but still a
-#      credential and still not something that belongs in a log line, so it
-#      is redacted from the day that release lands rather than from the day
-#      somebody remembers to edit this file. See "The redaction itself"
-#      below for how to add the next one.
+#   1. The map lists `mt=` alongside `access_token=`. Since server 0.0.49,
+#      current clients fetch media with a short-lived signed ticket (?mt=)
+#      instead of ?access_token= — a smaller exposure, but still a
+#      credential and still not something that belongs in a log line.
+#      Older clients still send the token. See "The redaction itself" below
+#      for how to add the next parameter.
 #
 #   2. THE FIX IS FORWARD-ONLY. Every access log already written, and every
 #      rotated archive of one, contains live bearer tokens — and because token
@@ -224,14 +223,15 @@
 #  request, with the token. Low volume, not zero, and every one of those tokens
 #  is live — expiry slides forward on use, so an old line can still work.
 #
-#  THE REAL FIX IS THE TOKEN LEAVING THE URL. Signed media tickets replace
-#  ?access_token= with a short-lived, single-purpose ticket; that is scheduled
-#  for the release after this one. The access-log map above already covers
-#  `mt=`, but revisit THIS block when it lands — a ticket in an error-log
-#  line is a much smaller problem than a session token, but it is still a
-#  credential on disk, and nothing here redacts it.
+#  THE REAL FIX IS THE TOKEN LEAVING THE URL, and for current clients it has:
+#  since server 0.0.49 they send a signed media ticket (?mt=), good for one
+#  object for minutes (media_ticket_ttl_seconds, default 300), not the session
+#  token. A ticket in an error-log line is a much smaller problem than a
+#  session token — it is still a credential on disk, but a dead one within
+#  minutes. What remains is clients from before tickets, which still send
+#  ?access_token=.
 #
-#  Until then, the one lever available is suppression, and it costs you the
+#  For those, the one lever available is suppression, and it costs you the
 #  diagnostics for exactly the failures you would want to debug. It is NOT
 #  enabled by default: a media path that fails silently is its own incident,
 #  and this is a low-volume residue with a scheduled fix. Enable it only if you
@@ -278,10 +278,7 @@
 #
 #  TO ADD A PARAMETER, add it to the (?:access_token|mt) alternation in BOTH
 #  maps. They have to stay identical: pass 2 is what makes pass 1 safe to
-#  splice. `mt` — the signed media ticket arriving next release — is listed
-#  already. It costs nothing until the server starts sending it, and listing
-#  it now means no deployment ends up redacting tokens but not tickets
-#  because the conf was not re-copied on upgrade.
+#  splice. `mt` is the signed media ticket current clients send.
 #
 #  A parameter only matches where its name starts immediately after `?` or
 #  `&` and is followed by `=`, so `my_access_token=`, `access_tokens=` and
@@ -477,8 +474,8 @@ server {
         # Uncomment to keep session tokens out of the error log, at the cost of
         # every error-level diagnostic for the chat API (413s, upstream
         # failures and timeouts). Read "ERROR LOGGING" at the top of this file
-        # first — this is a deliberate trade, not a free win, and the real fix
-        # arrives with signed media tickets. Uncomment it in the /sync block
+        # first — this is a deliberate trade, not a free win; only clients from
+        # before signed media tickets still put the token in the URL. Uncomment it in the /sync block
         # above too, or that path keeps logging.
         # error_log /var/log/nginx/error.log crit;
 
@@ -649,8 +646,8 @@ server {
         # Uncomment to keep session tokens out of the error log, at the cost of
         # every error-level diagnostic for the chat API (413s, upstream
         # failures and timeouts). Read "ERROR LOGGING" at the top of this file
-        # first — this is a deliberate trade, not a free win, and the real fix
-        # arrives with signed media tickets. Uncomment it in the /sync block
+        # first — this is a deliberate trade, not a free win; only clients from
+        # before signed media tickets still put the token in the URL. Uncomment it in the /sync block
         # above too, or that path keeps logging.
         # error_log /var/log/nginx/error.log crit;
 

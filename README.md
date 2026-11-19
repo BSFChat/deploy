@@ -28,8 +28,11 @@ sudo ./setup.sh
 docker compose up -d
 ```
 
-`./setup.sh --check` re-validates `.env` and the generated files without
-writing anything. Re-run `sudo ./setup.sh` after **any** change to `.env`.
+`sudo ./setup.sh --check` re-validates `.env` and the generated files without
+writing anything. Run it as root when TLS is on: the key (and, for Let's
+Encrypt, the whole `live/` directory) is root-only, and a non-root check that
+cannot read them fails rather than passing unchecked. Re-run `sudo ./setup.sh`
+after **any** change to `.env`.
 
 `setup.sh` reads `.env` as data, not as a shell script: `KEY=value`, values
 optionally in `"…"` or `'…'`, `#` comments. Every value is checked for what it
@@ -794,7 +797,7 @@ thumbnail request logs as
 not. It is two `map` blocks rather than one because a single regex can redact
 only one occurrence; the second pass drops the whole query string if anything
 credential-shaped is still present after the first. `mt=`, the signed media
-ticket arriving next release, is already covered. The header comment in the
+ticket current clients send instead of the token, is covered too. The header comment in the
 template says how to add the next parameter and how to check it with `perl`.
 
 Two things this does not do:
@@ -846,9 +849,12 @@ Two things this does not do:
   a server restart or crash with media requests in flight logs one line per
   in-flight request.
 
-  **The real fix is the token leaving the URL**, which arrives with signed media
-  tickets in the release after this one. Until then the only lever is
-  `error_log ... crit;`, which drops everything at `error` level and so costs
+  **The real fix is the token leaving the URL**, and it has: since server
+  0.0.49, current clients fetch media with a signed media ticket (`?mt=`)
+  that is good for one object and expires within minutes (the server's
+  `media_ticket_ttl_seconds`, default 300), not with the session token. What
+  is left is an older client still sending `?access_token=`. For that, the
+  only lever is `error_log ... crit;`, which drops everything at `error` level and so costs
   you the diagnostics for exactly the failures you would want to debug. It ships
   commented out in `location /` for that reason. Turn it on only if you have
   decided tokens-on-disk is the bigger risk for your deployment, and verify it
@@ -952,7 +958,7 @@ This replaces the server's data with the archive's. Read it through before
 starting.
 
 ```bash
-cd /root/bsfchat/deploy
+cd /opt/bsfchat
 
 # 0. Prove the archive is good BEFORE you destroy anything.
 ./backup.sh --verify /path/to/bsfchat-<stamp>.tar.gz
@@ -1003,7 +1009,7 @@ docker compose up -d
 docker compose logs -f server
 
 # 7. Check it from outside.
-curl -s http://127.0.0.1:8448/_matrix/client/versions | jq .
+curl -s http://127.0.0.1:8448/_matrix/client/versions | jq .versions
 curl -s http://127.0.0.1:8480/.well-known/openid-configuration | jq .
 
 # 8. Only once you have signed in and read a channel:
@@ -1072,11 +1078,12 @@ The same option is `./backup.sh --keep-min N` by hand.
 
 The `bsfchat` log format keeps session tokens out of the access log. Nothing
 keeps them out of the **error** log: nginx has no `log_format` for it, its
-entries carry the request line as received, and the desktop client fetches
-media with the token as a query parameter. Token expiry slides forward on use,
-so an error-log line from last week can still be a live credential. Rotation is
-the only expiry those tokens have until signed media tickets take the token out
-of the URL. See "Access logs" above for the full reasoning.
+entries carry the request line as received, and clients from before signed
+media tickets (server 0.0.49) fetch media with the session token as a query
+parameter. Token expiry slides forward on use, so an error-log line from last
+week can still be a live credential, and rotation is the only expiry it has.
+Current clients send a short-lived ticket instead. See "Access logs" above for
+the full reasoning.
 
 So the 14 days is a bound on credential exposure. Treat a broken rotation as a
 security incident, not a full disk.
@@ -1087,7 +1094,7 @@ Thirty nightly archives including media is a different footprint from the one
 backup a month you have been taking by hand. Measure first:
 
 ```bash
-cd /root/bsfchat/deploy
+cd /opt/bsfchat
 df -h .
 du -sh data/server/media data/server/bsfchat.db data/identity/identity.db
 du -sk data/server/media data/server/bsfchat.db data/identity/identity.db \
@@ -1165,7 +1172,7 @@ ps -o user=,comm= -C nginx | sort -u
 ```
 
 If that is not `www-data`, edit the `create` line in
-`/root/bsfchat/deploy/logrotate/nginx` before installing it, and fix
+`/opt/bsfchat/logrotate/nginx` before installing it, and fix
 `logrotate/nginx` in the repo so the next deployment does not reinstate it.
 
 Then install it **as** `/etc/logrotate.d/nginx`, replacing the packaged file:
@@ -1175,7 +1182,7 @@ Then install it **as** `/etc/logrotate.d/nginx`, replacing the packaged file:
 cp -a /etc/logrotate.d/nginx /root/logrotate.d-nginx.packaged.bak
 ls -l /root/logrotate.d-nginx.packaged.bak
 
-cp /root/bsfchat/deploy/logrotate/nginx /etc/logrotate.d/nginx
+cp /opt/bsfchat/logrotate/nginx /etc/logrotate.d/nginx
 
 # NOT optional. logrotate SILENTLY IGNORES a config file in logrotate.d that
 # is not owned by uid 0 -- it prints "Ignoring nginx because the file owner is
@@ -1259,7 +1266,7 @@ logrotate -d /etc/logrotate.conf 2>&1 | grep -iE 'ignoring|duplicate|^error'
 ### Step 4 — render and install the backup units
 
 ```bash
-cd /root/bsfchat/deploy
+cd /opt/bsfchat
 git pull
 
 # Renders systemd/bsfchat-backup.service with THIS deployment's absolute path
@@ -1297,7 +1304,7 @@ rendered one, the same way it does for the nginx config.
 Never let a schedule be the first thing that runs this.
 
 ```bash
-cd /root/bsfchat/deploy
+cd /opt/bsfchat
 
 # Read-only: what retention will delete on the first run.
 ./backup.sh --prune-only --prune-older-than 30 --dry-run backups
@@ -1403,7 +1410,7 @@ cat > /etc/systemd/system/bsfchat-backup.service.d/no-media.conf <<'EOF'
 # The empty ExecStart= is required: without it this ADDS a second command
 # rather than replacing the inherited one, and you get two backups a night.
 ExecStart=
-ExecStart=/root/bsfchat/deploy/backup.sh --no-media --require-private-dest /root/bsfchat/deploy/backups
+ExecStart=/opt/bsfchat/backup.sh --no-media --require-private-dest /opt/bsfchat/backups
 EOF
 systemctl daemon-reload
 systemctl cat bsfchat-backup.service      # confirm ONE ExecStart, with --no-media
@@ -1420,12 +1427,12 @@ Description=BSFChat weekly full backup (including media)
 
 [Service]
 Type=oneshot
-WorkingDirectory=/root/bsfchat/deploy
+WorkingDirectory=/opt/bsfchat
 UMask=0077
 Nice=19
 IOSchedulingClass=idle
 TimeoutStartSec=7200
-ExecStart=/root/bsfchat/deploy/backup.sh --require-private-dest /root/bsfchat/deploy/backups
+ExecStart=/opt/bsfchat/backup.sh --require-private-dest /opt/bsfchat/backups
 EOF
 cat > /etc/systemd/system/bsfchat-backup-full.timer <<'EOF'
 [Unit]
@@ -1485,8 +1492,8 @@ rather than only reducing it.
   set up here.
 
 - **Error-log tokens are bounded, not eliminated.** 14 days is an expiry, not a
-  redaction. The fix is the token leaving the URL — signed media tickets — see
-  "Access logs".
+  redaction. Signed media tickets took the token out of current clients'
+  URLs; older clients still put it there. See "Access logs".
 
 ## Updating
 
@@ -1498,12 +1505,20 @@ docker compose up -d
 That pulls whatever your channel currently points at. Check what you got:
 
 ```bash
-curl -s http://127.0.0.1:8448/_matrix/client/versions | jq .   # server
-curl -s http://127.0.0.1:8480/.well-known/openid-configuration | jq . # identity
-docker compose logs server | head -1
+# Server: the first log line, e.g. "BSFChat server 0.0.53-rc.2 (rev …, beta channel)"
+docker compose logs server | grep -m1 'BSFChat server'
+# Identity: bsfchat_version / _revision / _channel in its discovery document
+curl -s http://127.0.0.1:8480/.well-known/openid-configuration \
+    | jq '{bsfchat_version, bsfchat_revision, bsfchat_channel}'
+# Either, without starting anything: the image label
+docker inspect -f '{{index .Config.Labels "org.opencontainers.image.version"}}' \
+    bsfchat-server bsfchat-identity
 ```
 
-Both report a version, a revision and the channel they were built on.
+The server's `/_matrix/client/versions` reports its build (`bsfchat.version`,
+`bsfchat.revision`, `bsfchat.channel`) only to a request carrying a valid
+access token; without one those keys are absent, so a plain `curl` shows no
+version. That is deliberate, so a scanner cannot list unpatched servers.
 
 ## Switching channels
 

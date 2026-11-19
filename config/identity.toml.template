@@ -11,6 +11,14 @@ port = 8480
 # claim against this string byte-for-byte, so a trailing slash, a http://
 # scheme or a bare hostname will fail discovery.
 issuer_url = "https://${ID_HOST}"
+# Who users should contact when they cannot sign in (a forgotten password, a
+# lost authenticator): SUPPORT_CONTACT in .env, an email address or an
+# https:// URL, shown on the "Forgot password?" page. This service sends no
+# email, so recovery is you resetting the password by hand:
+#   docker exec -it bsfchat-identity bsfchat-id \
+#       --config /etc/bsfchat/identity.toml --reset-password <username>
+# Empty shows only generic "contact the operator" advice.
+support_contact = "${SUPPORT_CONTACT}"
 
 [database]
 # Absolute, and inside the /data volume — see the note in server.toml.
@@ -69,6 +77,22 @@ trusted_proxies = ["172.16.0.0/12"]
 # original sign-in.
 refresh_token_idle_days = 30
 refresh_token_max_lifetime_days = 90
+
+# First-party apps.
+[apps]
+# Where the official mobile app's sign-in returns: an https URL the phone hands
+# only to the verified BSFChat app (Android App Links / iOS associated
+# domains). Leave the default unless you ship your own app build.
+# mobile_redirect_uri = "https://bsfchat.com/oauth/callback"
+#
+# Re-admits bsfchat://oauth/callback, which mobile app builds released before
+# the https callback (0.0.48 and earlier) use to sign in. ANY app on a phone
+# can claim that scheme and sign in as BSFChat with one tap of Allow, so it is
+# off by default: with it off, those old builds cannot sign in (the service
+# logs a WARNING at startup saying it removed the redirect). Turn it on only
+# while giving your users time to update, say so to them, and turn it off
+# again afterwards.
+allow_legacy_mobile_scheme = false
 
 [housekeeping]
 # How often expired sessions, auth codes, login tokens, consent requests and

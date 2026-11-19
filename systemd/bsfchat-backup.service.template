@@ -103,8 +103,9 @@ StandardOutput=journal
 StandardError=journal
 
 # NO systemd sandboxing here, on purpose. The obvious hardening is actively
-# wrong for this unit: ProtectHome=true hides /root, and this deployment lives
-# in /root/bsfchat/deploy, so it would break the backup outright while looking
+# wrong for this unit: ProtectHome=true hides /root and /home, and a
+# deployment kept there (bsfchat.com's own lives under /root; the README's
+# /opt/bsfchat would survive it) breaks outright while looking
 # like a security improvement. ProtectSystem=strict needs a ReadWritePaths for
 # the deploy directory and would have to be revisited every time the layout
 # moves. A root oneshot whose entire job is to read every file in the

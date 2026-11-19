@@ -192,7 +192,7 @@ fi
 ENV_KEYS="CHAT_HOST ID_HOST TURN_HOST TURN_REALM TURN_PORT TURN_MIN_PORT
           TURN_MAX_PORT TURN_SECRET TURN_EXTERNAL_IP TURN_DENIED_PEER_IPS
           MAX_UPLOAD_MB REGISTRATION_ENABLED ALLOW_PEER_TO_PEER BSFCHAT_TAG
-          BSFCHAT_SERVER_TAG BSFCHAT_IDENTITY_TAG PUSH_ENABLED
+          BSFCHAT_SERVER_TAG BSFCHAT_IDENTITY_TAG PUSH_ENABLED SUPPORT_CONTACT
           COTURN_TAG BACKUP_RETENTION_DAYS BACKUP_KEEP_MIN
           TLS_MODE TLS_CERT TLS_KEY"
 # .env is the only input: a value exported in the calling shell must not
@@ -407,6 +407,22 @@ for entry in $TURN_DENIED_PEER_IPS; do
         die "TURN_DENIED_PEER_IPS: '$entry' is not an IP address or an A-B range."
 done
 
+# Who users contact when they cannot sign in: shown by the identity service
+# on its forgot-password page. Optional (empty shows generic advice). An email
+# address or an https:// URL, from characters that are inert in a TOML string
+# and in sed — the identity service itself takes printable ASCII up to 256.
+SUPPORT_CONTACT=${SUPPORT_CONTACT:-}
+if [ -n "$SUPPORT_CONTACT" ]; then
+    case "$SUPPORT_CONTACT" in
+        *[!A-Za-z0-9._%+@:/?=~#-]*)
+            die "SUPPORT_CONTACT may contain only letters, digits and . _ % + @ : / ? = ~ # -
+         (an email address or an https:// URL), got: $SUPPORT_CONTACT" ;;
+        https://?*|[!@]*@?*.?*) ;;
+        *)  die "SUPPORT_CONTACT must be an email address or an https:// URL, got: $SUPPORT_CONTACT" ;;
+    esac
+    [ "${#SUPPORT_CONTACT}" -le 256 ] || die "SUPPORT_CONTACT is longer than 256 characters."
+fi
+
 # The chat server's link-preview fetcher must not be pointed back at this
 # host through its own public address, which no built-in rule can know. The
 # same addresses the relay is kept away from: TURN_EXTERNAL_IP (both halves)
@@ -559,12 +575,28 @@ check_tls_files() {
     [ "$CHECK_ONLY" = 1 ] || report=tls_warn
     for f in "$TLS_CERT" "$TLS_KEY"; do
         if [ -f "$f" ]; then
-            continue
+            [ -r "$f" ] && continue
+            # Exists but unreadable: the key is normally root-only (0600), and
+            # without this openssl's failure below would read as "not a PEM
+            # key", which sends people looking for a broken file.
+            if [ "$IS_ROOT" = 0 ]; then
+                $report "$f exists but this user cannot read it (it is
+         normally root-only), so it could not be checked. Run:
+             sudo ./setup.sh --check"
+            else
+                $report "$f exists but cannot be read, even as root. Check its
+         permissions and any mandatory access control (SELinux, AppArmor)."
+            fi
+            return 0
         fi
         if [ "$IS_ROOT" = 0 ] && ! { [ -d "${f%/*}" ] && [ -x "${f%/*}" ]; }; then
             # /etc/letsencrypt/live is root-only, so a non-root check cannot tell
-            # "missing" from "not allowed to look".
-            note "NOTE: cannot see $f as a non-root user; run sudo ./setup.sh --check to verify it."
+            # "missing" from "not allowed to look". Under --check that is a
+            # failure, not a pass: a check that cannot see the certificate has
+            # not checked it.
+            $report "cannot see $f as a non-root user (its directory is not
+         readable), so the certificate was NOT checked. Run:
+             sudo ./setup.sh --check"
             return 0
         fi
         $report "TLS_MODE=$TLS_MODE, but $f does not exist.
@@ -699,7 +731,8 @@ render() {
                TURN_MIN_PORT TURN_MAX_PORT TURN_SECRET TURN_PUBLIC_IP \
                TURN_PRIVATE_IP MAX_UPLOAD_MB NGINX_MAX_BODY_MB \
                REGISTRATION_ENABLED ALLOW_PEER_TO_PEER PUSH_ENABLED \
-               URL_PREVIEW_IP_DENYLIST TURN_TOTAL_QUOTA DEPLOY_DIR \
+               URL_PREVIEW_IP_DENYLIST TURN_TOTAL_QUOTA SUPPORT_CONTACT \
+               DEPLOY_DIR \
                BACKUP_RETENTION_DAYS BACKUP_KEEP_MIN TLS_CERT TLS_KEY; do
         eval "val=\$$var"
         set -- "$@" -e "s|\${$var}|$(esc "$val")|g"

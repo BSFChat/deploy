@@ -68,15 +68,19 @@
 # The access log stops collecting them once the `bsfchat` log format in
 # nginx/bsfchat.conf.template is deployed. The ERROR log does not: nginx has no
 # format control there and a token in the URL cannot be scrubbed out of it,
-# only suppressed, until signed media tickets take the token out of the URL
-# altogether. So this exclusion is not a transitional measure that expires with
+# only suppressed. Signed media tickets (server 0.0.49 onwards) took the
+# session token out of current clients' media URLs, but an older client still
+# sends ?access_token=, and lines written before the upgrade stay until they
+# rotate out. So this exclusion is not a transitional measure that expires with
 # the next nginx reload — keep it.
 #
 # Sweeping either log into a retained archive would turn a log-rotation problem
 # into a backup-retention problem. If you have a separate job that backs up
 # /var/log, rotate the nginx logs first; see "Access logs" in README.md.
 #
-# Also note: an archive taken before the RC's one-time VACUUM still contains
+# Also note: an archive taken before the server's one-time VACUUM (logged as
+# "One-time VACUUM: rewriting the database..." on the first start of a server
+# that has it) still contains
 # deleted-but-not-overwritten data — pre-hash plaintext access tokens dropped
 # by schema migration v7, pre-redaction message bodies, and the call-signalling
 # rows that migration v17 deleted precisely because they carry participants' IP
