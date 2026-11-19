@@ -1454,20 +1454,23 @@ Both report a version, a revision and the channel they were built on.
 
 ## Switching channels
 
-One setting, `BSFCHAT_TAG` in `.env`, applies to both the server and the
-identity service — they release together, and a stable server against a
-beta identity service is not a combination anyone tests.
+`BSFCHAT_TAG` in `.env` is the channel, and applies to both the server and
+the identity service — keep them on the same channel; a stable server against
+a beta identity service is not a combination anyone tests.
 
 | `BSFCHAT_TAG` | Channel | What you get |
 | --- | --- | --- |
 | `latest` | **stable** | The highest released version. The default. |
 | `latest-beta` | **beta** | The highest of stable *or* release candidate. Never behind `latest`. |
 | `main` | development | Tip of branch, rebuilt on every push. Unreviewed. |
-| `v0.1.0` | pinned | That exact release, forever. |
+
+A channel is not a version. The two images are versioned separately (server
+`0.0.53-rc.2` runs against identity `0.0.48-rc.2`, for example), so pinning
+is per image — see "Rolling back" below.
 
 ```bash
 $EDITOR .env          # BSFCHAT_TAG=latest-beta
-./setup.sh            # prints the channel it rendered
+sudo ./setup.sh       # prints the tag each image will use
 docker compose pull
 docker compose up -d
 ```
@@ -1498,12 +1501,39 @@ an exact version, never to a moving tag.
 
 ### Rolling back
 
-Channel tags move forward. To go back, pin the version you know worked:
+Channel tags move forward. To go back, pin each image to the version you
+know worked, with `BSFCHAT_SERVER_TAG` and `BSFCHAT_IDENTITY_TAG` in `.env`.
+Either one left unset (or empty) keeps following `BSFCHAT_TAG`.
+
+Two things trip people up:
+
+- **Image tags have no `v`.** The git tag and GitHub release `v0.0.53-rc.2`
+  is the image `ghcr.io/bsfchat/server:0.0.53-rc.2`. `setup.sh` refuses a
+  `v`-prefixed pin, because `docker compose pull` would only fail with
+  "manifest unknown".
+- **The server and identity versions differ.** Look each one up separately:
+  the releases pages of
+  [BSFChat/server](https://github.com/BSFChat/server/releases) and
+  [BSFChat/identity](https://github.com/BSFChat/identity/releases), or what
+  you are running now (see "Updating" above for how to read it).
+
+Also accepted: `X.Y` (the highest stable patch on that minor line) and
+`sha-<commit>` (one exact build). The full tag list is in
+`server/docs/release-channels.md`.
 
 ```bash
-$EDITOR .env          # BSFCHAT_TAG=v0.1.0
-./setup.sh && docker compose up -d
+# Find out what is running now, so you know what to pin:
+docker inspect -f '{{index .Config.Labels "org.opencontainers.image.version"}}' \
+    bsfchat-server bsfchat-identity
+
+$EDITOR .env          # BSFCHAT_SERVER_TAG=0.0.52
+                      # BSFCHAT_IDENTITY_TAG=0.0.47
+sudo ./setup.sh       # validates the tags and prints what each image will use
+docker compose pull
+docker compose up -d
 ```
+
+Remove the two lines (or empty them) to go back to following the channel.
 
 Database schema migrations run forward on start and are **not** reversible,
 so rolling the image back does not roll the database back. Take a backup

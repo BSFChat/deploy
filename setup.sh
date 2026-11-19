@@ -192,6 +192,7 @@ fi
 ENV_KEYS="CHAT_HOST ID_HOST TURN_HOST TURN_REALM TURN_PORT TURN_MIN_PORT
           TURN_MAX_PORT TURN_SECRET TURN_EXTERNAL_IP TURN_DENIED_PEER_IPS
           MAX_UPLOAD_MB REGISTRATION_ENABLED ALLOW_PEER_TO_PEER BSFCHAT_TAG
+          BSFCHAT_SERVER_TAG BSFCHAT_IDENTITY_TAG
           COTURN_TAG BACKUP_RETENTION_DAYS BACKUP_KEEP_MIN
           TLS_MODE TLS_CERT TLS_KEY"
 # .env is the only input: a value exported in the calling shell must not
@@ -326,9 +327,21 @@ for var in REGISTRATION_ENABLED ALLOW_PEER_TO_PEER; do
     eval "val=\$$var"
     is_bool "$val" || die "$var must be true or false, got: $val"
 done
-for var in BSFCHAT_TAG COTURN_TAG; do
-    eval "val=\$$var"
+for var in BSFCHAT_TAG COTURN_TAG BSFCHAT_SERVER_TAG BSFCHAT_IDENTITY_TAG; do
+    eval "val=\${$var:-}"
+    # The two per-image pins are optional: empty means "follow BSFCHAT_TAG".
+    [ -n "$val" ] || continue
     is_tag "$val" || die "$var is not a valid image tag: $val"
+    # BSFChat image tags carry no "v": git tag v0.0.53-rc.2 is published as
+    # :0.0.53-rc.2, so a "v" pin names an image that does not exist and
+    # `docker compose pull` fails with "manifest unknown".
+    case "$var:$val" in
+        COTURN_TAG:*) ;;
+        *:v[0-9]*)
+            die "$var=$val — BSFChat image tags have no leading v.
+         The git tag $val is published as the image tag ${val#v}:
+             $var=${val#v}" ;;
+    esac
 done
 is_safe_path "$DEPLOY_DIR" || die "This deployment's directory contains characters that cannot be
          written safely into the systemd unit:
@@ -821,18 +834,24 @@ find data/identity -name '*.pem' -type f -exec chmod 600 {} + 2>/dev/null || tru
 # line in .env that decides whether you run reviewed releases or tip of
 # branch, and it is the setting most likely to be wrong without anyone
 # noticing until something breaks.
-case "$BSFCHAT_TAG" in
-    latest)
-        CHANNEL_NOTE="stable — the highest released version" ;;
-    latest-beta)
-        CHANNEL_NOTE="beta — stable plus release candidates" ;;
-    main)
-        CHANNEL_NOTE="DEVELOPMENT — tip of branch, unreviewed and untagged" ;;
-    v*)
-        CHANNEL_NOTE="pinned to this exact release; it will never move" ;;
-    *)
-        CHANNEL_NOTE="unrecognised. Expected latest, latest-beta, main or vX.Y.Z" ;;
-esac
+# What a tag means, for the summary below. Image tags have no "v" (see the
+# validation above): X.Y.Z[-pre] is one release, X.Y the highest stable patch
+# on that line, sha-<commit> one build.
+describe_tag() {
+    case "$1" in
+        latest)       echo "stable — the highest released version" ;;
+        latest-beta)  echo "beta — stable plus release candidates" ;;
+        main)         echo "DEVELOPMENT — tip of branch, unreviewed and untagged" ;;
+        [0-9]*.[0-9]*.[0-9]*) echo "pinned to this exact release; it will never move" ;;
+        [0-9]*.[0-9]*) echo "highest stable patch release on this line" ;;
+        sha-*)        echo "pinned to one build; it will never move" ;;
+        *)            echo "unrecognised. Expected latest, latest-beta, main or X.Y.Z" ;;
+    esac
+}
+SERVER_TAG=${BSFCHAT_SERVER_TAG:-$BSFCHAT_TAG}
+IDENTITY_TAG=${BSFCHAT_IDENTITY_TAG:-$BSFCHAT_TAG}
+CHANNEL_NOTE="server   :${SERVER_TAG} — $(describe_tag "$SERVER_TAG")
+    identity :${IDENTITY_TAG} — $(describe_tag "$IDENTITY_TAG")"
 
 if [ "$TLS_ON" = 1 ]; then
     TLS_HINT=", certificate $TLS_CERT"
@@ -845,10 +864,11 @@ cat <<EOF
 
   Done.
 
-  Release channel: ${BSFCHAT_TAG}
+  Images (BSFCHAT_TAG=${BSFCHAT_TAG}):
     ${CHANNEL_NOTE}
-    Change it with BSFCHAT_TAG in .env, then:
-      ./setup.sh && docker compose pull && docker compose up -d
+    Change them with BSFCHAT_TAG, or pin with BSFCHAT_SERVER_TAG /
+    BSFCHAT_IDENTITY_TAG, in .env, then:
+      sudo ./setup.sh && docker compose pull && docker compose up -d
 
   Next:
     1. Firewall — open ${TURN_PORT}/tcp, ${TURN_PORT}/udp and
