@@ -942,6 +942,9 @@ cat <<EOF
        origin-pull limit caps /sync below the protocol's 300s maximum and
        no nginx setting raises it.
     4. docker compose up -d
+       Already running? Use  docker compose up -d --force-recreate
+       The rendered files are bind-mounted and read at startup, and a plain
+       up -d does not notice they changed: it keeps the old settings.
     5. Retention — nothing is scheduled until you install the two units and
        the logrotate config by hand. Until then this deployment keeps nginx
        logs on whatever schedule the nginx package set, and takes no backups
