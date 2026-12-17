@@ -916,6 +916,17 @@ those files, so a restore without them serves a broken image or a failed
 download for every attachment ever posted, forever. Back media up separately if
 you skip it here.
 
+A missing identity database or signing key fails the backup, because the
+archive could not restore the identity service and `--verify` would reject it.
+Pass `--no-identity` only on a deployment that does not run that service; the
+archive records it and `--verify` then does not expect them. Files the server
+deletes while media is being copied are left out and counted, not an error.
+Interrupted runs leave their plaintext staging in the destination; retention
+(`--prune-older-than`) removes it once it is a day old.
+
+`sh tests/test-backup.sh` exercises these cases against a fake deployment in a
+temporary directory.
+
 The archive is written `0600`, **and it is a complete plaintext copy of the
 server.** Every message, the signing key, the TURN secret. The mode stops at
 the filesystem it is written to — encrypt it before it goes anywhere else:
