@@ -32,7 +32,10 @@ docker compose up -d
 writing anything. Run it as root when TLS is on: the key (and, for Let's
 Encrypt, the whole `live/` directory) is root-only, and a non-root check that
 cannot read them fails rather than passing unchecked. Re-run `sudo ./setup.sh`
-after **any** change to `.env`.
+after **any** change to `.env`, and then, if the services are already running,
+`docker compose up -d --force-recreate`. The rendered files are bind-mounted
+and read at startup; a plain `docker compose up -d` does not notice that their
+contents changed and leaves the containers on the old settings.
 
 `setup.sh` reads `.env` as data, not as a shell script: `KEY=value`, values
 optionally in `"…"` or `'…'`, `#` comments. Every value is checked for what it
@@ -915,6 +918,17 @@ Understand what you are choosing: the database still references every one of
 those files, so a restore without them serves a broken image or a failed
 download for every attachment ever posted, forever. Back media up separately if
 you skip it here.
+
+A missing identity database or signing key fails the backup, because the
+archive could not restore the identity service and `--verify` would reject it.
+Pass `--no-identity` only on a deployment that does not run that service; the
+archive records it and `--verify` then does not expect them. Files the server
+deletes while media is being copied are left out and counted, not an error.
+Interrupted runs leave their plaintext staging in the destination; retention
+(`--prune-older-than`) removes it once it is a day old.
+
+`sh tests/test-backup.sh` exercises these cases against a fake deployment in a
+temporary directory.
 
 The archive is written `0600`, **and it is a complete plaintext copy of the
 server.** Every message, the signing key, the TURN secret. The mode stops at

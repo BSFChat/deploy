@@ -5,6 +5,9 @@
 #   ./backup.sh /mnt/backups    write it somewhere else
 #   ./backup.sh --verify FILE   prove that archive actually restores
 #   ./backup.sh --no-media      skip uploaded media (much smaller, lossy)
+#   ./backup.sh --no-identity   for a deployment that does not run the identity
+#                               service: back up without its database and key
+#                               (otherwise their absence is an error)
 #
 # Retention (see "Retention" below, and README.md "Retention and rotation"):
 #
@@ -105,6 +108,9 @@
 # filesystem mtime, not from the stamp in the name, so an archive that was
 # copied or restored into this directory counts as new from the moment it
 # landed. The stamp in the name is the real backup time; cross-check with it.
+# It also removes what an interrupted run of this script left behind (its
+# staging directory or half-written archive) once that is a day old; see
+# prune_stale_staging.
 #
 # The off-by-one, said out loud: --prune-older-than 30 deletes archives that
 # are 30 or more days old, so what survives is everything from the last 30
@@ -198,8 +204,18 @@ if [ "${1:-}" = "--verify" ]; then
     root=$(find "$scratch" -maxdepth 1 -mindepth 1 -type d | head -n 1)
     [ -n "$root" ] || die "$archive does not contain the expected directory."
 
+    # An archive taken with --no-identity says so, and is not failed for
+    # lacking what that deployment never had.
+    dbs="server/bsfchat.db identity/identity.db"
+    files="data/identity/keys/private.pem .env"
+    if [ -f "$root/NO_IDENTITY" ]; then
+        dbs="server/bsfchat.db"
+        files=".env"
+        note "taken with --no-identity: no identity database or signing key expected"
+    fi
+
     rc=0
-    for db in server/bsfchat.db identity/identity.db; do
+    for db in $dbs; do
         path="$root/data/$db"
         if [ ! -f "$path" ]; then
             note "MISSING: data/$db"
@@ -217,7 +233,7 @@ if [ "${1:-}" = "--verify" ]; then
         fi
     done
 
-    for f in data/identity/keys/private.pem .env; do
+    for f in $files; do
         [ -f "$root/$f" ] && note "present: $f" || { note "MISSING: $f"; rc=1; }
     done
 
@@ -247,10 +263,12 @@ KEEP_MIN=0
 PRUNE_ONLY=0
 DRY_RUN=0
 REQUIRE_PRIVATE_DEST=0
+WITH_IDENTITY=1
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --no-media)            WITH_MEDIA=0 ;;
+        --no-identity)         WITH_IDENTITY=0 ;;
         --prune-only)          PRUNE_ONLY=1 ;;
         --dry-run)             DRY_RUN=1 ;;
         --require-private-dest) REQUIRE_PRIVATE_DEST=1 ;;
@@ -296,6 +314,15 @@ if [ "$DRY_RUN" = 1 ] && [ "$PRUNE_ONLY" = 0 ]; then
          backup has no dry run — it either writes an archive or it does not.
          For a read-only report of what retention would delete:
            ./backup.sh --prune-only --prune-older-than DAYS --dry-run"
+fi
+
+# A destination that is (or runs through) a symlink is used by its real path:
+# `ls -ld` on the link reports the link's own lrwxrwxrwx, which
+# --require-private-dest refused every night whatever the directory's mode,
+# and find does not descend into a symlinked starting point, so retention
+# found nothing to delete. One that does not exist yet is created below.
+if [ -d "$DEST" ]; then
+    DEST=$(CDPATH='' cd -- "$DEST" && pwd -P) || die "cannot enter $DEST."
 fi
 
 # ---------------------------------------------------------------------------
@@ -356,11 +383,41 @@ check_dest_private() {
 # -name pattern that only matches what this script itself writes. An encrypted
 # bsfchat-<stamp>.tar.gz.age does not match on purpose — it is also not
 # retained by anything, which is worth knowing if you encrypt in place.
+# A run that was killed (SIGKILL, the unit's timeout, a reboot) never reaches
+# its trap and leaves its plaintext staging behind: the .bsfchat-<stamp>.partial
+# directory, the bsfchat-<stamp> directory it is renamed to before tar, or a
+# half-written .bsfchat-<stamp>.tar.gz.partial. None matches the archive
+# pattern, so retention never saw them and they were kept forever. Removed
+# once a day old, so a backup still running alongside is never touched.
+prune_stale_staging() {
+    stale=$(find "$DEST" -maxdepth 1 -mindepth 1 -mtime +0 \
+                 \( -name '.bsfchat-*.partial' -o \( -type d -name 'bsfchat-*Z' \) \) \
+                 2>/dev/null | sort || true)
+    [ -n "$stale" ] || return 0
+    old_ifs=$IFS
+    IFS='
+'
+    set -f
+    for f in $stale; do
+        if [ "$DRY_RUN" = 1 ]; then
+            note "would delete leftover of an interrupted backup: $f"
+        else
+            rm -rf "$f" || die "could not delete $f, left by an interrupted backup.
+         Check the mode and ownership of $DEST."
+            note "deleted leftover of an interrupted backup: $f"
+        fi
+    done
+    set +f
+    IFS=$old_ifs
+}
+
 prune() {
     days="$1"
     threshold=$(( days - 1 ))
 
     [ -d "$DEST" ] || { note "retention: $DEST does not exist yet, nothing to prune."; return 0; }
+
+    prune_stale_staging
 
     # `|| true` inside the substitution: find exits non-zero on an unreadable
     # entry, and `set -e` would take the whole script down mid-retention.
@@ -378,16 +435,26 @@ prune() {
         protected=$(find "$DEST" -maxdepth 1 -type f -name 'bsfchat-*.tar.gz' 2>/dev/null \
                         | sort -r | head -n "$KEEP_MIN" || true)
     fi
+    # One path per line, and the loops below split on newlines only, with
+    # globbing off: split on spaces, a destination such as "/mnt/my backups"
+    # deleted nothing and fed rm the fragments of each path.
     victims=""
     held=0
+    old_ifs=$IFS
+    IFS='
+'
+    set -f
     for f in $aged; do
-        if [ -n "$protected" ] && printf '%s\n' "$protected" | grep -qxF "$f"; then
+        if [ -n "$protected" ] && printf '%s\n' "$protected" | grep -qxF -- "$f"; then
             held=$(( held + 1 ))
             note "kept past retention (--keep-min $KEEP_MIN): $f"
             continue
         fi
-        victims="$victims $f"
+        victims="$victims$f
+"
     done
+    set +f
+    IFS=$old_ifs
     if [ "$held" -gt 0 ]; then
         note ""
         note "WARNING: $held archive(s) are $days or more days old and were kept only"
@@ -404,6 +471,9 @@ prune() {
     fi
 
     n=0
+    IFS='
+'
+    set -f
     for f in $victims; do
         n=$(( n + 1 ))
         if [ "$DRY_RUN" = 1 ]; then
@@ -414,6 +484,8 @@ prune() {
             note "deleted: $f"
         fi
     done
+    set +f
+    IFS=$old_ifs
 
     remaining=$(( kept - n ))
     if [ "$DRY_RUN" = 1 ]; then
@@ -447,6 +519,20 @@ fi
 
 [ -f data/server/bsfchat.db ] || die "data/server/bsfchat.db does not exist. Is this the right
          directory, and has the server ever started?"
+
+# The identity service is part of every deployment this repository sets up.
+# Without its database and signing key the archive cannot restore it, and
+# --verify rejects it, so their absence fails the backup now rather than on
+# the day of the restore. --no-identity is for a deployment that does not run
+# it; the archive then says so and --verify does not expect them.
+if [ "$WITH_IDENTITY" = 1 ]; then
+    [ -f data/identity/identity.db ] || die "data/identity/identity.db does not exist, so this
+         backup could not restore the identity service. If this deployment
+         does not run it, pass --no-identity."
+    [ -f data/identity/keys/private.pem ] || die "data/identity/keys/private.pem does not exist: without the
+         identity service's signing key a restore logs everybody out. If
+         this deployment does not run the identity service, pass --no-identity."
+fi
 
 # ---------------------------------------------------------------------------
 # Will it fit?
@@ -579,14 +665,19 @@ snapshot() {
 }
 
 snapshot data/server/bsfchat.db    "$STAGE/data/server/bsfchat.db"
-snapshot data/identity/identity.db "$STAGE/data/identity/identity.db"
+if [ "$WITH_IDENTITY" = 1 ]; then
+    snapshot data/identity/identity.db "$STAGE/data/identity/identity.db"
+else
+    printf 'taken with --no-identity\n' > "$STAGE/NO_IDENTITY"
+    note "SKIPPED the identity service (--no-identity)."
+fi
 
 # ---------------------------------------------------------------------------
 # Everything else the deployment cannot be rebuilt without
 # ---------------------------------------------------------------------------
 # The OIDC signing key. Not derivable from anything else: lose it and every
 # issued token is invalid and everybody is logged out, permanently.
-if [ -d data/identity/keys ]; then
+if [ "$WITH_IDENTITY" = 1 ]; then
     cp -a data/identity/keys "$STAGE/data/identity/keys"
     note "copied: data/identity/keys"
 fi
@@ -600,8 +691,19 @@ fi
 # is skippable because on a large server it dominates the archive, but a
 # restore without it serves broken images and failed downloads forever: the
 # database still references every one of them.
+# The server deletes media while it runs (deleted messages, expired previews,
+# the reaper), so a file can vanish between cp listing a directory and
+# copying it. That file is simply not in the backup, as if it had gone a
+# moment earlier; under `set -e` it used to fail the whole night's backup.
+# Only that is tolerated: any other error (a full disk, an unreadable file)
+# still fails it. LC_ALL=C so the message is the one matched here.
 if [ "$WITH_MEDIA" = 1 ] && [ -d data/server/media ]; then
-    cp -a data/server/media "$STAGE/data/server/media"
+    if ! media_errors=$(LC_ALL=C cp -a data/server/media "$STAGE/data/server/media" 2>&1); then
+        other=$(printf '%s\n' "$media_errors" | grep -v ': No such file or directory$' || true)
+        [ -z "$other" ] || die "copying data/server/media failed:
+$other"
+        note "media: $(printf '%s\n' "$media_errors" | wc -l | tr -d ' ') file(s) were deleted by the server while being copied; left out."
+    fi
     note "copied: data/server/media ($(du -sh data/server/media | cut -f1 | tr -d ' '))"
 elif [ "$WITH_MEDIA" = 0 ]; then
     note "SKIPPED media (--no-media). The restored server will 404 every upload."

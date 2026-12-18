@@ -631,6 +631,61 @@ check_tls_files() {
 }
 tls_warn() { note "WARNING: $1"; }
 
+# ---------------------------------------------------------------------------
+# Render
+# ---------------------------------------------------------------------------
+# Only ${NAME} is substituted. nginx's own $host / $remote_addr variables have
+# no braces and are left untouched.
+#
+# Every value was validated above against what it is (hostname, port,
+# address, tag, safe path), so none can contain a newline or sed's |, & or \.
+# They are escaped anyway: validation is the reason this is safe, escaping is
+# what keeps it safe when somebody adds a variable and forgets to validate it.
+#
+# Templates may also carry `#@if TLS_ON` / `#@if TLS_OFF` ... `#@endif`
+# sections (not nested). The one TLS_MODE does not select is dropped whole and
+# the marker lines are removed, so the output has no trace of the other mode.
+esc() { printf '%s\n' "$1" | sed -e 's/[\\|&]/\\&/g'; }
+if [ "$TLS_ON" = 1 ]; then TLS_DROP=TLS_OFF; TLS_KEEP=TLS_ON
+else                       TLS_DROP=TLS_ON;  TLS_KEEP=TLS_OFF; fi
+render() {
+    src="$1"; dst="$2"
+    set --
+    for var in CHAT_HOST ID_HOST TURN_HOST TURN_REALM TURN_PORT \
+               TURN_MIN_PORT TURN_MAX_PORT TURN_SECRET TURN_PUBLIC_IP \
+               TURN_PRIVATE_IP MAX_UPLOAD_MB NGINX_MAX_BODY_MB \
+               REGISTRATION_ENABLED ALLOW_PEER_TO_PEER PUSH_ENABLED \
+               URL_PREVIEW_IP_DENYLIST TURN_TOTAL_QUOTA SUPPORT_CONTACT \
+               DEPLOY_DIR \
+               BACKUP_RETENTION_DAYS BACKUP_KEEP_MIN TLS_CERT TLS_KEY; do
+        eval "val=\$$var"
+        set -- "$@" -e "s|\${$var}|$(esc "$val")|g"
+    done
+    sed -e "/^#@if $TLS_DROP\$/,/^#@endif\$/d" \
+        -e "/^#@if $TLS_KEEP\$/d" -e '/^#@endif$/d' \
+        "$@" "$src" > "$dst"
+    [ "$CHECK_ONLY" = 1 ] || note "wrote $dst"
+}
+
+# Everything setup.sh generates, under the directory given (the deployment
+# itself, or a scratch copy for --check).
+render_all() {
+    out="${1:+$1/}"
+    render config/server.toml.template     "${out}config/server.toml"
+    render config/identity.toml.template   "${out}config/identity.toml"
+    render config/turnserver.conf.template "${out}config/turnserver.conf"
+    if [ -n "$TURN_DENIED_PEER_IPS" ]; then
+        {
+            printf '\n# From TURN_DENIED_PEER_IPS in .env: further addresses of this host.\n'
+            for entry in $TURN_DENIED_PEER_IPS; do
+                printf 'denied-peer-ip=%s\n' "$entry"
+            done
+        } >> "${out}config/turnserver.conf"
+    fi
+    render nginx/bsfchat.conf.template     "${out}nginx/bsfchat.conf"
+    render systemd/bsfchat-backup.service.template "${out}systemd/bsfchat-backup.service"
+}
+
 if [ "$CHECK_ONLY" = 1 ]; then
     for f in config/server.toml config/identity.toml \
              config/turnserver.conf nginx/bsfchat.conf \
@@ -640,6 +695,28 @@ if [ "$CHECK_ONLY" = 1 ]; then
             die "$f still contains placeholder values. Run ./setup.sh."
         fi
     done
+
+    # Every rendered file must be exactly what ./setup.sh would write from
+    # .env now. Checking a few values (the TURN secret, the TLS paths) let any
+    # other change to .env, a hostname, a port, the upload limit, pass as
+    # "OK" while the services still ran on the old values. Rendered into a
+    # scratch directory and compared; the files are not printed, since two of
+    # them hold the TURN secret.
+    fresh=$(mktemp -d)
+    # shellcheck disable=SC2064
+    trap "rm -rf '$fresh'" EXIT INT TERM
+    mkdir -p "$fresh/config" "$fresh/nginx" "$fresh/systemd"
+    render_all "$fresh"
+    stale=""
+    for f in config/server.toml config/identity.toml config/turnserver.conf \
+             nginx/bsfchat.conf systemd/bsfchat-backup.service; do
+        cmp -s "$f" "$fresh/$f" || stale="$stale $f"
+    done
+    rm -rf "$fresh"
+    trap - EXIT INT TERM
+    [ -z "$stale" ] || die "these do not match what .env renders to now:$stale
+         .env (or a template) changed since ./setup.sh last ran. Run
+         ./setup.sh, then: docker compose up -d --force-recreate"
 
     # The TURN secret is no longer on coturn's command line, so docker-compose
     # is no longer the thing that notices it is missing. Check it here instead:
@@ -707,55 +784,7 @@ if [ "$CHECK_ONLY" = 1 ]; then
     exit 0
 fi
 
-# ---------------------------------------------------------------------------
-# Render
-# ---------------------------------------------------------------------------
-# Only ${NAME} is substituted. nginx's own $host / $remote_addr variables have
-# no braces and are left untouched.
-#
-# Every value was validated above against what it is (hostname, port,
-# address, tag, safe path), so none can contain a newline or sed's |, & or \.
-# They are escaped anyway: validation is the reason this is safe, escaping is
-# what keeps it safe when somebody adds a variable and forgets to validate it.
-#
-# Templates may also carry `#@if TLS_ON` / `#@if TLS_OFF` ... `#@endif`
-# sections (not nested). The one TLS_MODE does not select is dropped whole and
-# the marker lines are removed, so the output has no trace of the other mode.
-esc() { printf '%s\n' "$1" | sed -e 's/[\\|&]/\\&/g'; }
-if [ "$TLS_ON" = 1 ]; then TLS_DROP=TLS_OFF; TLS_KEEP=TLS_ON
-else                       TLS_DROP=TLS_ON;  TLS_KEEP=TLS_OFF; fi
-render() {
-    src="$1"; dst="$2"
-    set --
-    for var in CHAT_HOST ID_HOST TURN_HOST TURN_REALM TURN_PORT \
-               TURN_MIN_PORT TURN_MAX_PORT TURN_SECRET TURN_PUBLIC_IP \
-               TURN_PRIVATE_IP MAX_UPLOAD_MB NGINX_MAX_BODY_MB \
-               REGISTRATION_ENABLED ALLOW_PEER_TO_PEER PUSH_ENABLED \
-               URL_PREVIEW_IP_DENYLIST TURN_TOTAL_QUOTA SUPPORT_CONTACT \
-               DEPLOY_DIR \
-               BACKUP_RETENTION_DAYS BACKUP_KEEP_MIN TLS_CERT TLS_KEY; do
-        eval "val=\$$var"
-        set -- "$@" -e "s|\${$var}|$(esc "$val")|g"
-    done
-    sed -e "/^#@if $TLS_DROP\$/,/^#@endif\$/d" \
-        -e "/^#@if $TLS_KEEP\$/d" -e '/^#@endif$/d' \
-        "$@" "$src" > "$dst"
-    note "wrote $dst"
-}
-
-render config/server.toml.template     config/server.toml
-render config/identity.toml.template   config/identity.toml
-render config/turnserver.conf.template config/turnserver.conf
-if [ -n "$TURN_DENIED_PEER_IPS" ]; then
-    {
-        printf '\n# From TURN_DENIED_PEER_IPS in .env: further addresses of this host.\n'
-        for entry in $TURN_DENIED_PEER_IPS; do
-            printf 'denied-peer-ip=%s\n' "$entry"
-        done
-    } >> config/turnserver.conf
-fi
-render nginx/bsfchat.conf.template     nginx/bsfchat.conf
-render systemd/bsfchat-backup.service.template systemd/bsfchat-backup.service
+render_all
 check_tls_files
 
 # Rendering the file is not installing it. Say so if the two have parted.
@@ -942,6 +971,9 @@ cat <<EOF
        origin-pull limit caps /sync below the protocol's 300s maximum and
        no nginx setting raises it.
     4. docker compose up -d
+       Already running? Use  docker compose up -d --force-recreate
+       The rendered files are bind-mounted and read at startup, and a plain
+       up -d does not notice they changed: it keeps the old settings.
     5. Retention — nothing is scheduled until you install the two units and
        the logrotate config by hand. Until then this deployment keeps nginx
        logs on whatever schedule the nginx package set, and takes no backups
